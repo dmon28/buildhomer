@@ -46,6 +46,10 @@ outputType = "console"
 localPort = 8000
 externalPort = 8000
 
+[[ports]]
+localPort = 5000
+externalPort = 80
+
 [nix]
 packages = ["psmisc"]
 channel = "stable-25_05"
