@@ -1,17 +1,93 @@
-from datetime import datetime, timezone
+import asyncio
+from datetime import datetime, timezone, timedelta
 from typing import Optional
-from fastapi import APIRouter, Depends, HTTPException, Request, BackgroundTasks
+from fastapi import APIRouter, Depends, HTTPException, Request, BackgroundTasks, Query
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from ..db import get_db
 from ..models import Trip, TripStatus, PaymentStatus, Route, User, Payment, Vehicle
 from ..agents.dispatcher_agent import find_available_van, assign_trip
-from ..agents.traffic_agent import analyze_commute
+from ..agents.traffic_agent import analyze_commute, get_drive_duration, get_transit_duration
 from ..utils.dodo_handler import create_payment_intent
 from ..utils.twilio_handler import send_trip_confirmation
+from ..utils.mta_client import get_line_status
 
 router = APIRouter(prefix="/trips", tags=["trips"])
+
+
+def _parse_arrival_time(desired_arrival_time: str) -> datetime:
+    now = datetime.now(tz=timezone.utc)
+    try:
+        h, m = [int(x) for x in desired_arrival_time.split(':')]
+        t = now.replace(hour=h, minute=m, second=0, microsecond=0)
+        if t < now:
+            t += timedelta(days=1)
+        return t
+    except Exception:
+        return now + timedelta(minutes=90)
+
+
+def _fmt_time(dt: datetime) -> str:
+    local = dt + timedelta(hours=-4)
+    h, m = local.hour, local.minute
+    period = 'AM' if h < 12 else 'PM'
+    h = h % 12 or 12
+    return f"{h:02d}:{m:02d} {period}"
+
+
+@router.get("/predict-route")
+async def predict_route(
+    origin_address: str = Query(...),
+    destination_address: str = Query(...),
+    desired_arrival_time: str = Query("09:00"),
+    subway_lines: Optional[str] = Query(None),
+):
+    arrival_dt = _parse_arrival_time(desired_arrival_time)
+    now = datetime.now(tz=timezone.utc)
+
+    drive_info, transit_info = None, None
+    try:
+        drive_info, transit_info = await asyncio.gather(
+            get_drive_duration(origin_address, destination_address),
+            get_transit_duration(origin_address, destination_address),
+        )
+    except Exception as e:
+        print(f"[predict-route] traffic error: {e}")
+
+    van_seconds = drive_info["duration_seconds"] if drive_info else 1800
+    van_eta = max(5, (van_seconds // 60) + 5)
+    subway_eta = (transit_info["duration_seconds"] // 60) if transit_info else None
+
+    mta_delay = 0
+    if subway_lines:
+        lines = [l.strip().upper() for l in subway_lines.split(",") if l.strip()]
+        try:
+            mta = await get_line_status(lines)
+            for d in mta.get("disruptions", []):
+                mta_delay = max(mta_delay, d.get("delay_seconds", 0) // 60)
+        except Exception as e:
+            print(f"[predict-route] MTA error: {e}")
+        if subway_eta and mta_delay:
+            subway_eta += mta_delay
+
+    pickup_dt = arrival_dt - timedelta(minutes=van_eta)
+    if pickup_dt < now:
+        pickup_dt = now + timedelta(minutes=5)
+    dropoff_dt = pickup_dt + timedelta(minutes=van_eta)
+
+    return {
+        "van_eta_minutes": van_eta,
+        "van_fare": 6.00,
+        "seats_available": 14,
+        "estimated_pickup_time": _fmt_time(pickup_dt),
+        "estimated_dropoff_time": _fmt_time(dropoff_dt),
+        "subway_eta_minutes": subway_eta,
+        "mta_delay_minutes": mta_delay,
+        "drive_info": drive_info,
+        "transit_info": transit_info,
+        "route_id": None,
+    }
 
 
 class BookTripRequest(BaseModel):

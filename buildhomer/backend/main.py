@@ -14,6 +14,7 @@ from .routes.auth import router as auth_router
 from .routes.trips import router as trips_router
 from .routes.payments import router as payments_router
 from .routes.driver import router as driver_router
+from .routes.traffic import router as traffic_router
 
 SECRET_KEY = os.getenv("SESSION_SECRET_KEY", "buildhomer-change-me-in-production")
 ALLOWED_ORIGINS = os.getenv("ALLOWED_ORIGINS", "*").split(",")
@@ -102,6 +103,7 @@ app.include_router(auth_router)
 app.include_router(trips_router)
 app.include_router(payments_router)
 app.include_router(driver_router)
+app.include_router(traffic_router)
 
 
 @app.get("/", tags=["health"])
@@ -127,6 +129,9 @@ async def health_check():
 
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
+    from fastapi import HTTPException as _HTTPEx
+    if isinstance(exc, _HTTPEx):
+        return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
     print(f"[error] {request.method} {request.url}: {exc}")
     return JSONResponse(
         status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,

@@ -1,0 +1,185 @@
+# BUILDHOMER COMMUTE PREDICTOR — AGENT BUILD PROMPT
+## Paste this entire prompt into the Replit Agent chat (left sidebar)
+
+---
+
+## MISSION
+
+Build and deploy **Commute Predictor** — a monetizable SaaS feature that integrates with the existing Buildhomer FastAPI backend. Users input home + work addresses, and the app returns real-time commute comparisons (subway vs Buildhomer van) with live booking.
+
+**Timeline:** Ship within 8 hours. Deploy to Railway.
+
+---
+
+## FEATURE SPEC
+
+**User flow:**
+1. User visits web app
+2. Types in home address (e.g., "31st St & Ditmars Blvd, Astoria")
+3. Types in work address (e.g., "500 5th Ave, New York")
+4. Selects desired arrival time (e.g., "9:00 AM")
+5. Clicks "Check My Commute"
+6. App returns:
+   - **Subway option:** "N train: 32 minutes (currently delayed 8 min)"
+   - **Buildhomer option:** "Van: 18 minutes, $6 flat, seats available"
+   - **Real-time MTA status** for relevant lines
+7. User clicks "Book Van" → triggers existing `/api/trips/book` endpoint
+8. Payment via Stripe subscription (optional: $2.99/month for unlimited predictions, or $0.99 per prediction)
+
+**Data captured:**
+- Every prediction request logs to database
+- Every booking logs origin, destination, predicted vs actual time
+- This feeds the real estate data engine (Phase 2)
+
+---
+
+## TECH STACK
+
+**Frontend:** React 18 + Vite (same as main app will be)
+**Backend:** Existing FastAPI (no new backend code needed)
+**Database:** Existing Supabase (Trip table)
+**Payments:** Stripe (for subscription or per-prediction charges)
+**Deployment:** Railway or Render (free tier)
+**LLM:** Replit's built-in LLM (for traffic assessment, already wired in `traffic_agent.py`)
+
+---
+
+## EXACT BUILD STEPS
+
+### Step 1: Create React frontend project
+```bash
+cd ~/workspace
+npm create vite@latest buildhomer-predictor -- --template react
+cd buildhomer-predictor
+npm install
+npm install axios react-router-dom stripe
+```
+
+### Step 2: Create the main UI component
+Build `src/components/CommutePredictor.jsx` with:
+- Two input fields (home address, work address)
+- Time picker (desired arrival time)
+- "Check My Commute" button
+- Results section showing:
+  - Subway estimate + real MTA delay status (call `/api/traffic/mta-status`)
+  - Van estimate (call `/api/trips/predict-route`)
+  - "Book Van" button
+
+### Step 3: Connect to backend
+- Call existing `/api/traffic/mta-status` endpoint to get real-time subway delays
+- Call existing `/api/trips/predict-route` endpoint to get van ETA
+- Call `/api/trips/book` endpoint when user clicks "Book Van"
+
+### Step 4: Add Stripe subscription
+- Simple Stripe setup: $2.99/month for unlimited predictions
+- OR $0.99 per prediction (your choice)
+- Card collection on first prediction
+
+### Step 5: Add simple auth
+- Google OAuth login (reuse existing `/api/auth/register`)
+- Store user ID in localStorage
+- Pass user ID to all API calls
+
+### Step 6: Deploy to Railway
+1. Create Railway account (free tier)
+2. Connect GitHub repo
+3. Set environment variables (Stripe key, Supabase URL, etc.)
+4. Deploy
+
+---
+
+## BACKEND MODIFICATIONS NEEDED
+
+You only need to add **two new endpoints** to your existing FastAPI:
+
+**Endpoint 1: `/api/trips/predict-route` (GET)**
+- Input: origin_address, destination_address, desired_arrival_time
+- Output: 
+  ```json
+  {
+    "van_eta_minutes": 18,
+    "van_fare": 6.00,
+    "seats_available": 12,
+    "estimated_pickup_time": "08:47 AM",
+    "estimated_dropoff_time": "09:05 AM"
+  }
+  ```
+- Uses existing Traffic Agent + Dispatcher Agent logic
+- No new AI needed; reuse what's already wired
+
+**Endpoint 2: `/api/traffic/mta-status` (GET)**
+- Input: subway_lines (e.g., "N,W,4,5")
+- Output:
+  ```json
+  {
+    "N": {"status": "delayed", "delay_minutes": 8},
+    "W": {"status": "delayed", "delay_minutes": 5},
+    "4": {"status": "good_service", "delay_minutes": 0},
+    "5": {"status": "good_service", "delay_minutes": 0}
+  }
+  ```
+- Call existing MTA GTFS client (`mta_client.py`)
+- Return real-time line status
+
+---
+
+## AGENT INSTRUCTION
+
+You are building the Commute Predictor frontend and deploying it. Execute in this order:
+
+1. **Create React project structure** (Vite + dependencies)
+2. **Build CommutePredictor.jsx component** (form + results UI)
+3. **Add the two backend endpoints** (`predict-route`, `mta-status`) to `backend/routes/trips.py`
+4. **Wire frontend to backend** (axios calls to the two new endpoints)
+5. **Add Stripe subscription** (simple card form, $2.99/month)
+6. **Add Google OAuth** (connect to existing auth)
+7. **Create landing page** (simple: "Commute Predictor by Buildhomer")
+8. **Deploy to Railway** (connect GitHub, set env vars, go live)
+
+**Code delivery format:**
+- For each React component: full code block, copy-paste ready
+- For backend endpoints: exact Python code, add to existing files
+- For deployment: exact Railway setup steps
+
+Start with Step 1. When done with each step, output the complete code and next instruction.
+
+---
+
+## KEY CONSTRAINTS
+
+- **No new LLM calls.** Reuse existing `traffic_agent.py` and `dispatcher_agent.py` logic
+- **Minimal backend changes.** Only 2 new endpoints
+- **Copy-paste ready.** Every code block must be executable immediately
+- **Stripe is optional.** Can launch free first, add paywall later
+- **Mobile-first UI.** Responsive design (most Astoria commuters on phone)
+- **Real data.** Every prediction and booking logs to Trip table (feeds real estate layer)
+
+---
+
+## TIMELINE
+
+- Hours 1–2: React project + CommutePredictor component
+- Hours 2–3: Backend endpoints wired
+- Hours 3–4: Stripe + OAuth integrated
+- Hours 4–5: Landing page + testing
+- Hours 5–8: Deploy to Railway, iterate on live feedback
+
+---
+
+## SUCCESS CRITERIA
+
+✅ User can input address → get commute prediction
+✅ Prediction shows real-time MTA delays
+✅ User can click "Book Van" → triggers existing booking flow
+✅ Payment processed (Stripe or free trial)
+✅ Live on public URL (Railway)
+✅ Commute data logged to database
+✅ No errors in production logs
+
+---
+
+## READY?
+
+You have all the context. Start with Step 1: Create the React project. Output the exact npm commands and folder structure you're creating.
+
+Go.
