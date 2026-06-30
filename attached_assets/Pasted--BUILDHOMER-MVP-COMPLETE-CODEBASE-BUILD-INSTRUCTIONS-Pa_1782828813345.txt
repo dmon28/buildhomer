@@ -1,0 +1,211 @@
+# BUILDHOMER MVP — COMPLETE CODEBASE & BUILD INSTRUCTIONS
+## Paste this entire section into Replit Agent (left sidebar chat)
+
+---
+
+## PREAMBLE (READ FIRST)
+
+You are building **Buildhomer**, a commuter van dispatch platform with embedded real estate data capture. The architecture is locked:
+- **Backend**: FastAPI + PostgreSQL (Supabase) + Redis
+- **AI**: Replit's built-in LLM (provider-agnostic wrapper `llm_client`)
+- **Payments**: Dodo Payments
+- **Notifications**: Twilio (SMS/WhatsApp) + iMessage
+- **Data Goal**: Every trip captures precise origin address, destination work address, verified pickup/dropoff times, and subway line context — this is the commute-reality dataset future real estate phases are built on.
+
+**Build Rule**: One executable code block at a time. No explanations. Copy-paste ready.
+
+---
+
+## FILE STRUCTURE (CREATE THESE IN REPLIT)
+
+```
+buildhomer/
+├── backend/
+│   ├── __init__.py (empty)
+│   ├── models.py (✅ DONE — User, Route, Vehicle, Trip, Payment)
+│   ├── db.py (✅ DONE — Supabase connection + session management)
+│   ├── main.py (NEXT — FastAPI app entry, routes wiring)
+│   ├── llm_client.py (AI orchestration wrapper, provider-agnostic)
+│   ├── agents/
+│   │   ├── __init__.py
+│   │   ├── calendar_agent.py
+│   │   ├── traffic_agent.py
+│   │   ├── dispatcher_agent.py
+│   │   └── failsafe_agent.py
+│   ├── routes/
+│   │   ├── __init__.py
+│   │   ├── auth.py
+│   │   ├── trips.py
+│   │   ├── payments.py
+│   │   └── driver.py
+│   └── utils/
+│       ├── __init__.py
+│       ├── dodo_handler.py
+│       ├── twilio_handler.py
+│       └── mta_client.py
+├── .env (secrets file)
+├── requirements.txt (dependencies)
+└── README.md
+```
+
+---
+
+## NEXT IMMEDIATE STEPS (IN ORDER)
+
+### Step 1: Create `.env` file
+Create `backend/.env` with:
+```
+SUPABASE_URL=https://YOUR_PROJECT_ID.supabase.co
+SUPABASE_KEY=YOUR_ANON_KEY
+SUPABASE_DB_PASSWORD=YOUR_DB_PASSWORD
+REPLIT_LLM_API_KEY=your_replit_llm_key_here
+TWILIO_ACCOUNT_SID=your_twilio_sid
+TWILIO_AUTH_TOKEN=your_twilio_token
+TWILIO_PHONE_NUMBER=+1234567890
+DODO_API_KEY=your_dodo_key_here
+DODO_API_SECRET=your_dodo_secret_here
+MTA_API_KEY=your_mta_realtime_key_here
+GOOGLE_MAPS_API_KEY=your_google_maps_key
+```
+
+### Step 2: Install remaining dependencies
+```bash
+pip install google-auth-oauthlib google-auth-httplib2 google-api-python-client redis twilio python-multipart
+```
+
+### Step 3: Create `backend/__init__.py` (empty file)
+
+### Step 4: Feed this prompt to Replit Agent
+Copy everything below the "AGENT INSTRUCTION" line and paste into the Replit Agent chat. It will scaffold the remaining files.
+
+---
+
+## AGENT INSTRUCTION
+### (Paste this and everything below into the Replit Agent left sidebar)
+
+You are building Buildhomer MVP — a commuter van dispatch platform. All decisions are locked. Your job is to write the exact files listed below, one by one, in the order given. Each file is copy-paste ready.
+
+**Tech Stack (LOCKED)**:
+- FastAPI (async-first)
+- PostgreSQL via Supabase
+- Redis for queue state
+- Replit built-in LLM (provider-agnostic wrapper)
+- Dodo Payments (flat $6.00 fare)
+- Twilio SMS/WhatsApp + iMessage
+- Google Calendar API (read-only), MTA GTFS-Realtime
+
+**Design Principles**:
+- Multi-route ready from day 1 (no Phase 2 rewrites)
+- Real estate data engine baked in silently: every Trip logs origin_address, destination_work_address, pickup_time, dropoff_time, subway_line_context
+- Provider-agnostic: payment_method_id doesn't say "Dodo"; llm_client wraps any LLM
+- Async everywhere: all external API calls are async
+
+**File Order** (write in this order):
+1. `backend/llm_client.py` — LLM orchestration wrapper
+2. `backend/utils/mta_client.py` — MTA GTFS realtime parser
+3. `backend/utils/dodo_handler.py` — Dodo Payments webhook receiver
+4. `backend/utils/twilio_handler.py` — SMS/WhatsApp/iMessage notification sender
+5. `backend/agents/calendar_agent.py` — Google Calendar event detector
+6. `backend/agents/traffic_agent.py` — MTA + Google Maps traffic analyzer
+7. `backend/agents/dispatcher_agent.py` — Route + van assignment orchestrator
+8. `backend/agents/failsafe_agent.py` — Uber fallback trigger
+9. `backend/routes/auth.py` — Google OAuth + phone number onboarding
+10. `backend/routes/trips.py` — Trip CRUD, booking, status tracking
+11. `backend/routes/payments.py` — Dodo webhook handler, payment status
+12. `backend/routes/driver.py` — Driver manifest, GPS updates, vehicle status
+13. `backend/main.py` — FastAPI app, route wiring, middleware, startup hooks
+
+**Output Format**:
+For each file, output ONLY the code block in triple backticks, labeled with the filename. No explanation. One file per response.
+
+Example output format:
+```
+# backend/llm_client.py
+[complete file code here]
+```
+
+Ready? Start with `backend/llm_client.py`. Write the complete, production-ready code.
+
+---
+
+## HOW TO RUN THIS
+
+1. **Create the project structure** (folders and empty `__init__.py` files as shown above)
+2. **Paste this entire section into Replit Agent** (left sidebar chat)
+3. **Agent will write each file** — copy-paste each into Replit editor
+4. **Once all files are written**, run:
+   ```bash
+   cd backend
+   python db.py  # Test Supabase connection + create tables
+   python -m uvicorn main:app --reload --host 0.0.0.0 --port 8000
+   ```
+5. **API will be live** at `http://localhost:8000`
+6. **Docs** at `http://localhost:8000/docs` (Swagger UI)
+
+---
+
+## CRITICAL CHECKLIST BEFORE RUNNING
+
+- [ ] `.env` file created with all 9 API keys filled in
+- [ ] `requirements.txt` installed (`pip install -r requirements.txt`)
+- [ ] `backend/models.py` pasted ✅ (already done)
+- [ ] `backend/db.py` pasted ✅ (already done)
+- [ ] All 11 remaining files written by Agent
+- [ ] Supabase connection tested (`python backend/db.py`)
+- [ ] No import errors in any file
+
+---
+
+## WHAT EACH FILE DOES (BRIEF)
+
+| File | Purpose |
+|------|---------|
+| `llm_client.py` | Wraps Replit LLM (+ swappable to Groq later) for agent calls |
+| `mta_client.py` | Polls MTA GTFS-Realtime, parses L/N/W/4/5/6 line status |
+| `dodo_handler.py` | Receives Dodo payment webhook, updates Trip payment_status |
+| `twilio_handler.py` | Sends SMS/WhatsApp/iMessage alerts; integrates Apple Push Notification Service |
+| `calendar_agent.py` | Reads user's Google Calendar, detects 9 AM meetings, returns urgency score |
+| `traffic_agent.py` | Merges MTA + Google Maps data, recommends van vs subway vs Uber |
+| `dispatcher_agent.py` | Assigns riders to vans, optimizes route, calculates ETA |
+| `failsafe_agent.py` | If van GPS > 7 min late, calls Uber for Business API |
+| `auth.py` | Google OAuth login, phone capture, Stripe Checkout (will change to Dodo) |
+| `trips.py` | POST /trips/book (create trip + charge), GET /trips/{id}, PATCH status |
+| `payments.py` | Webhook receiver for Dodo, payment status updates |
+| `driver.py` | Driver dashboard: GPS updates, manifest, vehicle status |
+| `main.py` | FastAPI app setup, CORS, startup hooks, route registration |
+
+---
+
+## EXAMPLE REQUEST FLOW (end-to-end)
+
+```
+07:00 AM: User's phone alarm → Google Calendar check
+  ↓
+Calendar Agent detects "9:00 AM meeting at Grand Central"
+  ↓
+Traffic Agent polls MTA: N train stalled at Queensboro Plaza
+  ↓
+Dispatcher Agent: "Van #089 available, 22 min ETA to 31st & Ditmars"
+  ↓
+Twilio sends SMS: "N train down. Van hitting your corner 8:05 AM. Reply '1' to book."
+  ↓
+User replies "1"
+  ↓
+Dodo Payments processes $6.00 charge
+  ↓
+Trip status → "booked"
+  ↓
+Driver manifest updated, GPS tracking link sent
+  ↓
+(if van > 7 min late)
+  ↓
+Failsafe Agent calls Uber for Business, sends alert
+```
+
+---
+
+## YOU'RE READY
+
+Paste the "AGENT INSTRUCTION" section above into the Replit Agent left sidebar. It will write all 11 remaining files in order. Copy each one into your editor as it appears.
+
+Good luck. Ship fast.
