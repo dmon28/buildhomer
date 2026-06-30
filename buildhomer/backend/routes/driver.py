@@ -4,9 +4,9 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
-from backend.db import get_db
-from backend.models import Vehicle, Trip, User, TripStatus, VehicleStatus
-from backend.agents.dispatcher_agent import get_driver_manifest
+from ..db import get_db
+from ..models import Vehicle, Trip, User, TripStatus, VehicleStatus
+from ..agents.dispatcher_agent import get_driver_manifest
 
 router = APIRouter(prefix="/driver", tags=["driver"])
 
@@ -98,7 +98,6 @@ async def update_gps(
     vehicle.current_lat = body.lat
     vehicle.current_lng = body.lng
     vehicle.last_gps_update = datetime.now(tz=timezone.utc)
-
     await db.commit()
 
     return {
@@ -122,10 +121,7 @@ async def update_vehicle_status(
     await db.commit()
     await db.refresh(vehicle)
 
-    return {
-        "vehicle_id": str(vehicle.id),
-        "status": vehicle.status.value,
-    }
+    return {"vehicle_id": str(vehicle.id), "status": vehicle.status.value}
 
 
 @router.get("/manifest")
@@ -135,9 +131,7 @@ async def get_manifest(
 ):
     driver = await _get_driver(request, db)
     vehicle = await _get_driver_vehicle(driver, db)
-
-    manifest = await get_driver_manifest(db, str(vehicle.id))
-    return manifest
+    return await get_driver_manifest(db, str(vehicle.id))
 
 
 @router.post("/trip/{trip_id}/pickup")
@@ -152,7 +146,6 @@ async def mark_pickup(
     trip = result.scalar_one_or_none()
     if not trip:
         raise HTTPException(status_code=404, detail="Trip not found.")
-
     if str(trip.driver_id) != str(driver.id):
         raise HTTPException(status_code=403, detail="Not your trip.")
 
@@ -161,7 +154,11 @@ async def mark_pickup(
     trip.updated_at = datetime.now(tz=timezone.utc)
     await db.commit()
 
-    return {"trip_id": trip_id, "status": "in_progress", "pickup_time": trip.actual_pickup_time.isoformat()}
+    return {
+        "trip_id": trip_id,
+        "status": "in_progress",
+        "pickup_time": trip.actual_pickup_time.isoformat(),
+    }
 
 
 @router.post("/trip/{trip_id}/dropoff")
@@ -176,7 +173,6 @@ async def mark_dropoff(
     trip = result.scalar_one_or_none()
     if not trip:
         raise HTTPException(status_code=404, detail="Trip not found.")
-
     if str(trip.driver_id) != str(driver.id):
         raise HTTPException(status_code=403, detail="Not your trip.")
 
@@ -194,7 +190,11 @@ async def mark_dropoff(
 
     await db.commit()
 
-    return {"trip_id": trip_id, "status": "completed", "dropoff_time": trip.actual_dropoff_time.isoformat()}
+    return {
+        "trip_id": trip_id,
+        "status": "completed",
+        "dropoff_time": trip.actual_dropoff_time.isoformat(),
+    }
 
 
 @router.get("/vehicle/me")

@@ -1,15 +1,13 @@
 import os
-import json
 from datetime import datetime, timezone
-from fastapi import APIRouter, Depends, HTTPException, Request, status
-from fastapi.responses import RedirectResponse
-from pydantic import BaseModel, EmailStr
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import Flow
-from backend.db import get_db
-from backend.models import User, UserRole
+from ..db import get_db
+from ..models import User, UserRole
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -24,20 +22,22 @@ SCOPES = [
     "https://www.googleapis.com/auth/calendar.readonly",
 ]
 
-CLIENT_CONFIG = {
-    "web": {
-        "client_id": GOOGLE_CLIENT_ID,
-        "client_secret": GOOGLE_CLIENT_SECRET,
-        "redirect_uris": [GOOGLE_REDIRECT_URI],
-        "auth_uri": "https://accounts.google.com/o/oauth2/auth",
-        "token_uri": "https://oauth2.googleapis.com/token",
+
+def _client_config() -> dict:
+    return {
+        "web": {
+            "client_id": GOOGLE_CLIENT_ID,
+            "client_secret": GOOGLE_CLIENT_SECRET,
+            "redirect_uris": [GOOGLE_REDIRECT_URI],
+            "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+            "token_uri": "https://oauth2.googleapis.com/token",
+        }
     }
-}
 
 
 def _build_flow() -> Flow:
     return Flow.from_client_config(
-        CLIENT_CONFIG,
+        _client_config(),
         scopes=SCOPES,
         redirect_uri=GOOGLE_REDIRECT_URI,
     )
@@ -70,7 +70,7 @@ async def google_login(request: Request):
     if not GOOGLE_CLIENT_ID or not GOOGLE_CLIENT_SECRET:
         raise HTTPException(
             status_code=503,
-            detail="Google OAuth not configured. Set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET.",
+            detail="Google OAuth not configured. Set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in buildhomer/.env",
         )
     flow = _build_flow()
     auth_url, state = flow.authorization_url(
@@ -96,6 +96,7 @@ async def google_callback(
         raise HTTPException(status_code=400, detail=f"OAuth token exchange failed: {e}")
 
     credentials = flow.credentials
+
     import httpx
     async with httpx.AsyncClient() as client:
         userinfo_resp = await client.get(
@@ -129,8 +130,8 @@ async def google_callback(
 
     await db.commit()
     await db.refresh(user)
-
     request.session["user_id"] = str(user.id)
+
     return {
         "message": "Login successful",
         "user_id": str(user.id),

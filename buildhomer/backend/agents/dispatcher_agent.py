@@ -3,8 +3,8 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
-from backend.models import Vehicle, Trip, Route, User, VehicleStatus, TripStatus
-from backend.llm_client import llm_structured
+from ..models import Vehicle, Trip, Route, User, VehicleStatus, TripStatus
+from ..llm_client import llm_structured
 
 
 def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -188,8 +188,8 @@ async def get_driver_manifest(db: AsyncSession, vehicle_id: str) -> dict:
     vehicle_result = await db.execute(select(Vehicle).where(Vehicle.id == vehicle_id))
     vehicle = vehicle_result.scalar_one_or_none()
 
-    origin_lat = vehicle.current_lat or 40.7282 if vehicle else 40.7282
-    origin_lng = vehicle.current_lng or -73.9442 if vehicle else -73.9442
+    origin_lat = (vehicle.current_lat or 40.7282) if vehicle else 40.7282
+    origin_lng = (vehicle.current_lng or -73.9442) if vehicle else -73.9442
 
     ordered_pickups = await optimize_route_order(pickups, origin_lat, origin_lng)
 

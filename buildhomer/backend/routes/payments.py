@@ -2,9 +2,9 @@ import json
 from fastapi import APIRouter, Depends, HTTPException, Request, Header
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
-from backend.db import get_db
-from backend.models import Trip, Payment, PaymentStatus, TripStatus
-from backend.utils.dodo_handler import verify_dodo_signature, parse_dodo_event, refund_payment
+from ..db import get_db
+from ..models import Trip, Payment, PaymentStatus, TripStatus
+from ..utils.dodo_handler import verify_dodo_signature, parse_dodo_event, refund_payment
 
 router = APIRouter(prefix="/payments", tags=["payments"])
 
@@ -36,14 +36,17 @@ async def dodo_webhook(
     if not trip:
         return {"status": "ignored", "reason": f"trip {trip_id} not found"}
 
-    new_payment_status = PaymentStatus(event["status"]) if event["status"] in PaymentStatus.__members__.values() else None
+    new_status_val = event.get("status", "")
+    new_payment_status = None
+    for member in PaymentStatus:
+        if member.value == new_status_val:
+            new_payment_status = member
+            break
 
     if new_payment_status:
         trip.payment_status = new_payment_status
-
         if new_payment_status == PaymentStatus.paid and trip.status == TripStatus.pending:
             trip.status = TripStatus.booked
-
         if new_payment_status == PaymentStatus.failed:
             trip.status = TripStatus.cancelled
 
@@ -150,7 +153,6 @@ async def request_refund(
     trip.payment_status = PaymentStatus.refunded
     trip.status = TripStatus.cancelled
     payment.status = PaymentStatus.refunded
-
     await db.commit()
 
     return {

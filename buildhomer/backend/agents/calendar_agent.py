@@ -5,7 +5,7 @@ from typing import Optional
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
-from backend.llm_client import llm_structured
+from ..llm_client import llm_structured
 
 SCOPES = ["https://www.googleapis.com/auth/calendar.readonly"]
 
@@ -57,8 +57,7 @@ async def get_morning_events(
             )
             .execute()
         )
-        items = events_result.get("items", [])
-        return items
+        return events_result.get("items", [])
     except HttpError as e:
         print(f"Google Calendar API error: {e}")
         return []
@@ -87,10 +86,9 @@ def _compute_base_urgency(event: dict) -> float:
     if start_str:
         try:
             start_dt = datetime.fromisoformat(start_str)
-            start_hour = start_dt.hour
-            if 8 <= start_hour <= 9:
+            if 8 <= start_dt.hour <= 9:
                 urgency += 0.3
-            elif 9 < start_hour <= 10:
+            elif 9 < start_dt.hour <= 10:
                 urgency += 0.15
         except Exception:
             pass

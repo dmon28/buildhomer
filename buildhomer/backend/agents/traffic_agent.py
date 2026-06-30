@@ -1,15 +1,12 @@
 import os
+import asyncio
 import httpx
 from typing import Optional
-from backend.utils.mta_client import get_line_status
-from backend.llm_client import llm_structured
+from ..utils.mta_client import get_line_status
+from ..llm_client import llm_structured
 
 GOOGLE_MAPS_API_KEY = os.getenv("GOOGLE_MAPS_API_KEY", "")
 MAPS_DIRECTIONS_URL = "https://maps.googleapis.com/maps/api/directions/json"
-MAPS_DISTANCE_URL = "https://maps.googleapis.com/maps/api/distancematrix/json"
-
-VAN_FARE_CENTS = 600
-UBER_ESTIMATE_CENTS = 2500
 
 
 async def get_drive_duration(
@@ -80,6 +77,10 @@ async def get_transit_duration(
         return None
 
 
+async def _noop_mta():
+    return {"has_disruption": False, "disruptions": [], "lines_checked": []}
+
+
 async def analyze_commute(
     origin_address: str,
     destination_address: str,
@@ -87,16 +88,9 @@ async def analyze_commute(
     urgency_score: float = 0.5,
     departure_time: str = "now",
 ) -> dict:
-    mta_status, drive_info, transit_info = (
-        await get_line_status(subway_lines)
-        if subway_lines else {"has_disruption": False, "disruptions": []},
-        await get_drive_duration(origin_address, destination_address, departure_time),
-        await get_transit_duration(origin_address, destination_address, departure_time),
-    )
-
-    import asyncio
+    mta_coro = get_line_status(subway_lines) if subway_lines else _noop_mta()
     mta_status, drive_info, transit_info = await asyncio.gather(
-        get_line_status(subway_lines) if subway_lines else _noop_mta(),
+        mta_coro,
         get_drive_duration(origin_address, destination_address, departure_time),
         get_transit_duration(origin_address, destination_address, departure_time),
     )
@@ -154,7 +148,3 @@ async def analyze_commute(
         "urgency_score": urgency_score,
         "recommendation": ai_rec,
     }
-
-
-async def _noop_mta():
-    return {"has_disruption": False, "disruptions": [], "lines_checked": []}

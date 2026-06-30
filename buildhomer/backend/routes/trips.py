@@ -1,16 +1,15 @@
 from datetime import datetime, timezone
 from typing import Optional
-from uuid import UUID
-from fastapi import APIRouter, Depends, HTTPException, Request, status, BackgroundTasks
+from fastapi import APIRouter, Depends, HTTPException, Request, BackgroundTasks
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
-from backend.db import get_db
-from backend.models import Trip, TripStatus, PaymentStatus, Route, User, Payment
-from backend.agents.dispatcher_agent import find_available_van, assign_trip
-from backend.agents.traffic_agent import analyze_commute
-from backend.utils.dodo_handler import create_payment_intent
-from backend.utils.twilio_handler import send_trip_confirmation, send_mta_disruption_alert
+from ..db import get_db
+from ..models import Trip, TripStatus, PaymentStatus, Route, User, Payment, Vehicle
+from ..agents.dispatcher_agent import find_available_van, assign_trip
+from ..agents.traffic_agent import analyze_commute
+from ..utils.dodo_handler import create_payment_intent
+from ..utils.twilio_handler import send_trip_confirmation
 
 router = APIRouter(prefix="/trips", tags=["trips"])
 
@@ -54,9 +53,6 @@ class TripResponse(BaseModel):
     failsafe_triggered: bool
     created_at: str
 
-    class Config:
-        from_attributes = True
-
 
 async def _get_current_user(request: Request, db: AsyncSession) -> User:
     user_id = request.session.get("user_id")
@@ -69,7 +65,7 @@ async def _get_current_user(request: Request, db: AsyncSession) -> User:
     return user
 
 
-@router.post("/book", response_model=dict)
+@router.post("/book")
 async def book_trip(
     request: Request,
     body: BookTripRequest,
@@ -78,7 +74,9 @@ async def book_trip(
 ):
     user = await _get_current_user(request, db)
 
-    route_result = await db.execute(select(Route).where(Route.id == body.route_id, Route.is_active == True))
+    route_result = await db.execute(
+        select(Route).where(Route.id == body.route_id, Route.is_active == True)
+    )
     route = route_result.scalar_one_or_none()
     if not route:
         raise HTTPException(status_code=404, detail="Route not found or inactive.")
@@ -95,7 +93,7 @@ async def book_trip(
 
     mta_disruption = False
     if subway_lines:
-        from backend.utils.mta_client import get_line_status
+        from ..utils.mta_client import get_line_status
         try:
             mta_status = await get_line_status(subway_lines)
             mta_disruption = mta_status.get("has_disruption", False)
@@ -141,7 +139,6 @@ async def book_trip(
             )
             trip.payment_provider_ref = payment_intent.get("id")
             payment_ref = payment_intent.get("client_secret") or payment_intent.get("id")
-
             payment = Payment(
                 trip_id=trip.id,
                 rider_id=user.id,
@@ -187,6 +184,35 @@ async def book_trip(
     }
 
 
+@router.get("/my/history")
+async def my_trips(
+    request: Request,
+    limit: int = 20,
+    db: AsyncSession = Depends(get_db),
+):
+    user = await _get_current_user(request, db)
+    result = await db.execute(
+        select(Trip)
+        .where(Trip.rider_id == user.id)
+        .order_by(Trip.created_at.desc())
+        .limit(limit)
+    )
+    trips = result.scalars().all()
+    return [
+        {
+            "id": str(t.id),
+            "status": t.status.value,
+            "payment_status": t.payment_status.value,
+            "origin_address": t.origin_address,
+            "destination_work_address": t.destination_work_address,
+            "scheduled_pickup_time": t.scheduled_pickup_time.isoformat(),
+            "fare_cents": t.fare_cents,
+            "created_at": t.created_at.isoformat(),
+        }
+        for t in trips
+    ]
+
+
 @router.get("/{trip_id}", response_model=TripResponse)
 async def get_trip(
     trip_id: str,
@@ -205,7 +231,6 @@ async def get_trip(
 
     van_number = None
     if trip.vehicle_id:
-        from backend.models import Vehicle
         v_result = await db.execute(select(Vehicle).where(Vehicle.id == trip.vehicle_id))
         v = v_result.scalar_one_or_none()
         van_number = v.van_number if v else None
@@ -216,8 +241,7 @@ async def get_trip(
         arr = trip.estimated_arrival_time
         if arr.tzinfo is None:
             arr = arr.replace(tzinfo=timezone.utc)
-        delta = int((arr - now).total_seconds() / 60)
-        eta_minutes = max(0, delta)
+        eta_minutes = max(0, int((arr - now).total_seconds() / 60))
 
     return TripResponse(
         id=str(trip.id),
@@ -263,11 +287,10 @@ async def update_trip_status(
         trip.actual_pickup_time = datetime.fromisoformat(body.actual_pickup_time)
     if body.actual_dropoff_time:
         trip.actual_dropoff_time = datetime.fromisoformat(body.actual_dropoff_time)
-
     trip.updated_at = datetime.now(tz=timezone.utc)
+
     await db.commit()
     await db.refresh(trip)
-
     return {"trip_id": trip_id, "status": trip.status.value}
 
 
@@ -288,41 +311,9 @@ async def analyze_commute_endpoint(
     if user.subway_line_preference:
         subway_lines = [l.strip().upper() for l in user.subway_line_preference.split(",")]
 
-    result = await analyze_commute(
+    return await analyze_commute(
         origin_address=user.home_address,
         destination_address=user.work_address,
         subway_lines=subway_lines,
         urgency_score=0.5,
     )
-    return result
-
-
-@router.get("/my/history")
-async def my_trips(
-    request: Request,
-    limit: int = 20,
-    db: AsyncSession = Depends(get_db),
-):
-    user = await _get_current_user(request, db)
-
-    result = await db.execute(
-        select(Trip)
-        .where(Trip.rider_id == user.id)
-        .order_by(Trip.created_at.desc())
-        .limit(limit)
-    )
-    trips = result.scalars().all()
-
-    return [
-        {
-            "id": str(t.id),
-            "status": t.status.value,
-            "payment_status": t.payment_status.value,
-            "origin_address": t.origin_address,
-            "destination_work_address": t.destination_work_address,
-            "scheduled_pickup_time": t.scheduled_pickup_time.isoformat(),
-            "fare_cents": t.fare_cents,
-            "created_at": t.created_at.isoformat(),
-        }
-        for t in trips
-    ]

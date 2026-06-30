@@ -7,51 +7,58 @@ from fastapi.responses import JSONResponse
 from starlette.middleware.sessions import SessionMiddleware
 from dotenv import load_dotenv
 
-load_dotenv()
+load_dotenv(dotenv_path=os.path.join(os.path.dirname(__file__), "..", ".env"))
 
-from backend.db import init_db, check_connection
-from backend.routes.auth import router as auth_router
-from backend.routes.trips import router as trips_router
-from backend.routes.payments import router as payments_router
-from backend.routes.driver import router as driver_router
+from .db import check_connection, init_db
+from .routes.auth import router as auth_router
+from .routes.trips import router as trips_router
+from .routes.payments import router as payments_router
+from .routes.driver import router as driver_router
 
 SECRET_KEY = os.getenv("SESSION_SECRET_KEY", "buildhomer-change-me-in-production")
 ALLOWED_ORIGINS = os.getenv("ALLOWED_ORIGINS", "*").split(",")
 
 _failsafe_task: asyncio.Task | None = None
+_db_available: bool = False
 
 
 async def _failsafe_monitor_loop():
-    from backend.db import AsyncSessionLocal
-    from backend.agents.failsafe_agent import monitor_active_trips
+    from .db import _is_configured, _get_session_local
+    from .agents.failsafe_agent import monitor_active_trips
 
     while True:
+        await asyncio.sleep(120)
+        if not _is_configured():
+            continue
         try:
-            async with AsyncSessionLocal() as db:
+            SessionLocal = _get_session_local()
+            async with SessionLocal() as db:
                 triggered = await monitor_active_trips(db)
                 if triggered:
-                    print(f"Failsafe monitor: {len(triggered)} trips triggered.")
+                    print(f"[failsafe] {len(triggered)} trip(s) escalated.")
         except Exception as e:
-            print(f"Failsafe monitor error: {e}")
-        await asyncio.sleep(120)
+            print(f"[failsafe] monitor error: {e}")
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global _failsafe_task
+    global _failsafe_task, _db_available
     print("Buildhomer API starting up...")
-    db_ok = await check_connection()
-    if db_ok:
+
+    _db_available = await check_connection()
+    if _db_available:
         try:
             await init_db()
             print("Database tables ready.")
         except Exception as e:
-            print(f"WARNING: init_db failed (run with valid SUPABASE credentials): {e}")
+            print(f"[startup] init_db warning: {e}")
     else:
-        print("WARNING: Database not connected. Set SUPABASE_URL/KEY/DB_PASSWORD in .env to enable persistence.")
+        print(
+            "[startup] No database — API running in degraded mode. "
+            "Fill in buildhomer/.env to enable persistence."
+        )
 
     _failsafe_task = asyncio.create_task(_failsafe_monitor_loop())
-    print("Failsafe monitor started.")
 
     yield
 
@@ -109,19 +116,19 @@ async def root():
 
 @app.get("/health", tags=["health"])
 async def health_check():
-    from backend.db import check_connection
-    db_ok = await check_connection()
+    from .db import check_connection as _check
+    db_ok = await _check()
     return {
         "status": "ok" if db_ok else "degraded",
-        "database": "connected" if db_ok else "unreachable",
+        "database": "connected" if db_ok else "unconfigured — set SUPABASE_* in buildhomer/.env",
         "service": "buildhomer",
     }
 
 
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
-    print(f"Unhandled exception on {request.url}: {exc}")
+    print(f"[error] {request.method} {request.url}: {exc}")
     return JSONResponse(
         status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-        content={"detail": "Internal server error. Please try again."},
+        content={"detail": "Internal server error."},
     )
