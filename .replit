@@ -59,4 +59,6 @@ packages = ["psmisc"]
 channel = "stable-25_05"
 
 [deployment]
-deploymentTarget = "cloudrun"
+deploymentTarget = "autoscale"
+run = ["gunicorn", "-k", "uvicorn.workers.UvicornWorker", "-w", "2", "--bind", "0.0.0.0:5000", "main:app"]
+build = ["bash", "-c", "pip install -r buildhomer/requirements.txt && npm --prefix buildhomer-predictor install && npm --prefix buildhomer-predictor run build"]

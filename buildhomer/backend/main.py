@@ -1,9 +1,11 @@
 import os
 import asyncio
+from pathlib import Path
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, FileResponse
+from fastapi.staticfiles import StaticFiles
 from starlette.middleware.sessions import SessionMiddleware
 from dotenv import load_dotenv
 
@@ -19,8 +21,10 @@ from .routes.traffic import router as traffic_router
 SECRET_KEY = os.getenv("SESSION_SECRET_KEY", "buildhomer-change-me-in-production")
 ALLOWED_ORIGINS = os.getenv("ALLOWED_ORIGINS", "*").split(",")
 
+# Built React app lives here after `npm run build`
+DIST_DIR = Path(__file__).parent.parent.parent / "buildhomer-predictor" / "dist"
+
 _failsafe_task: asyncio.Task | None = None
-_db_available: bool = False
 
 
 async def _failsafe_monitor_loop():
@@ -41,11 +45,11 @@ async def _failsafe_monitor_loop():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global _failsafe_task, _db_available
+    global _failsafe_task
     print("Buildhomer API starting up...")
 
-    _db_available = await check_connection()
-    if _db_available:
+    db_ok = await check_connection()
+    if db_ok:
         await init_db()
     else:
         print(
@@ -93,11 +97,12 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-app.include_router(auth_router)
-app.include_router(trips_router)
-app.include_router(payments_router)
-app.include_router(driver_router)
-app.include_router(traffic_router)
+# ── API routes — all under /api so the React frontend (baseURL: '/api') hits them ──
+app.include_router(auth_router,     prefix="/api")
+app.include_router(trips_router,    prefix="/api")
+app.include_router(payments_router, prefix="/api")
+app.include_router(driver_router,   prefix="/api")
+app.include_router(traffic_router,  prefix="/api")
 
 
 @app.get("/", tags=["health"])
@@ -112,13 +117,29 @@ async def root():
 
 @app.get("/health", tags=["health"])
 async def health_check():
-    from .db import check_connection as _check
-    db_ok = await _check()
+    db_ok = await check_connection()
     return {
         "status": "ok" if db_ok else "degraded",
         "database": "connected" if db_ok else "run schema.sql in Supabase SQL Editor",
         "service": "buildhomer",
     }
+
+
+# ── Static file serving (production: React build, dev: falls back gracefully) ──
+if DIST_DIR.is_dir():
+    _assets = DIST_DIR / "assets"
+    if _assets.is_dir():
+        app.mount("/assets", StaticFiles(directory=str(_assets)), name="vite-assets")
+
+    @app.get("/favicon.ico", include_in_schema=False)
+    async def favicon():
+        f = DIST_DIR / "favicon.ico"
+        return FileResponse(str(f)) if f.exists() else JSONResponse({}, status_code=404)
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    async def serve_spa(full_path: str):
+        """Catch-all: return index.html so React Router handles client-side routing."""
+        return FileResponse(str(DIST_DIR / "index.html"))
 
 
 @app.exception_handler(Exception)
