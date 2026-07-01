@@ -2,22 +2,25 @@ import os
 import asyncio
 import httpx
 from typing import Optional
-from google.transit import gtfs_realtime_pb2
 from dotenv import load_dotenv
+from google.transit import gtfs_realtime_pb2
 
-load_dotenv()
+load_dotenv(dotenv_path=os.path.join(os.path.dirname(__file__), "..", "..", ".env"))
 
 MTA_API_KEY = os.getenv("MTA_API_KEY", "")
 
 MTA_FEEDS = {
-    "ace": "https://api-endpoint.mta.info/Dataservice/mtagtfsfeeds/nyct%2Fgtfs-ace",
-    "bdfm": "https://api-endpoint.mta.info/Dataservice/mtagtfsfeeds/nyct%2Fgtfs-bdfm",
-    "g": "https://api-endpoint.mta.info/Dataservice/mtagtfsfeeds/nyct%2Fgtfs-g",
-    "jz": "https://api-endpoint.mta.info/Dataservice/mtagtfsfeeds/nyct%2Fgtfs-jz",
-    "l": "https://api-endpoint.mta.info/Dataservice/mtagtfsfeeds/nyct%2Fgtfs-l",
-    "nqrw": "https://api-endpoint.mta.info/Dataservice/mtagtfsfeeds/nyct%2Fgtfs-nqrw",
+    "ace":     "https://api-endpoint.mta.info/Dataservice/mtagtfsfeeds/nyct%2Fgtfs-ace",
+    "bdfm":    "https://api-endpoint.mta.info/Dataservice/mtagtfsfeeds/nyct%2Fgtfs-bdfm",
+    "g":       "https://api-endpoint.mta.info/Dataservice/mtagtfsfeeds/nyct%2Fgtfs-g",
+    "jz":      "https://api-endpoint.mta.info/Dataservice/mtagtfsfeeds/nyct%2Fgtfs-jz",
+    "l":       "https://api-endpoint.mta.info/Dataservice/mtagtfsfeeds/nyct%2Fgtfs-l",
+    "nqrw":    os.getenv(
+                   "MTA_NQRW_FEED",
+                   "https://api-endpoint.mta.info/Dataservice/mtagtfsfeeds/nyct%2Fgtfs-nqrw",
+               ),
     "1234567": "https://api-endpoint.mta.info/Dataservice/mtagtfsfeeds/nyct%2Fgtfs",
-    "sir": "https://api-endpoint.mta.info/Dataservice/mtagtfsfeeds/nyct%2Fgtfs-si",
+    "sir":     "https://api-endpoint.mta.info/Dataservice/mtagtfsfeeds/nyct%2Fgtfs-si",
 }
 
 LINE_TO_FEED = {
@@ -33,94 +36,126 @@ LINE_TO_FEED = {
 }
 
 
+def _build_headers() -> dict:
+    """MTA GTFS-RT feeds are publicly accessible without an API key since 2023.
+    Still send the key if one is configured."""
+    if MTA_API_KEY:
+        return {"x-api-key": MTA_API_KEY}
+    return {}
+
+
 async def fetch_feed(feed_key: str) -> Optional[gtfs_realtime_pb2.FeedMessage]:
     url = MTA_FEEDS.get(feed_key)
     if not url:
         return None
-    headers = {"x-api-key": MTA_API_KEY}
     try:
         async with httpx.AsyncClient(timeout=10) as client:
-            resp = await client.get(url, headers=headers)
+            resp = await client.get(url, headers=_build_headers())
             resp.raise_for_status()
             feed = gtfs_realtime_pb2.FeedMessage()
             feed.ParseFromString(resp.content)
             return feed
     except Exception as e:
-        print(f"MTA feed fetch error [{feed_key}]: {e}")
+        print(f"[mta] feed fetch error [{feed_key}]: {e}")
         return None
 
 
-def _parse_disruptions(feed: gtfs_realtime_pb2.FeedMessage, lines: list[str]) -> list[dict]:
+def _parse_disruptions(
+    feed: gtfs_realtime_pb2.FeedMessage,
+    lines: list[str],
+) -> list[dict]:
     disruptions = []
-    line_set = set(l.upper() for l in lines)
+    line_set = {l.upper() for l in lines}
 
     for entity in feed.entity:
         if entity.HasField("alert"):
             alert = entity.alert
-            affected_lines = set()
-            for informed in alert.informed_entity:
-                if informed.route_id:
-                    affected_lines.add(informed.route_id.upper())
-
-            if affected_lines & line_set:
-                header = ""
-                desc = ""
-                if alert.header_text.translation:
-                    header = alert.header_text.translation[0].text
-                if alert.description_text.translation:
-                    desc = alert.description_text.translation[0].text
+            affected = {
+                ie.route_id.upper()
+                for ie in alert.informed_entity
+                if ie.route_id
+            }
+            matched = affected & line_set
+            if matched:
+                header = (
+                    alert.header_text.translation[0].text
+                    if alert.header_text.translation else ""
+                )
+                desc = (
+                    alert.description_text.translation[0].text
+                    if alert.description_text.translation else ""
+                )
                 disruptions.append({
-                    "lines": list(affected_lines & line_set),
+                    "lines": list(matched),
                     "header": header,
                     "description": desc,
                     "cause": alert.cause,
                     "effect": alert.effect,
+                    "delay_seconds": 0,
                 })
 
-        if entity.HasField("trip_update"):
+        elif entity.HasField("trip_update"):
             tu = entity.trip_update
             route_id = tu.trip.route_id.upper()
-            if route_id in line_set:
-                for stu in tu.stop_time_update:
-                    delay = 0
-                    if stu.HasField("arrival") and stu.arrival.delay:
-                        delay = stu.arrival.delay
-                    elif stu.HasField("departure") and stu.departure.delay:
-                        delay = stu.departure.delay
-                    if delay > 300:
-                        disruptions.append({
-                            "lines": [route_id],
-                            "header": f"{route_id} train delayed {delay // 60} min at stop {stu.stop_id}",
-                            "description": "",
-                            "cause": 0,
-                            "effect": 1,
-                            "delay_seconds": delay,
-                        })
+            if route_id not in line_set:
+                continue
+            for stu in tu.stop_time_update:
+                delay = 0
+                if stu.HasField("arrival") and stu.arrival.delay:
+                    delay = stu.arrival.delay
+                elif stu.HasField("departure") and stu.departure.delay:
+                    delay = stu.departure.delay
+                if delay > 300:
+                    disruptions.append({
+                        "lines": [route_id],
+                        "header": (
+                            f"{route_id} train delayed ~{delay // 60} min"
+                            f" (stop {stu.stop_id})"
+                        ),
+                        "description": "",
+                        "cause": 0,
+                        "effect": 1,
+                        "delay_seconds": delay,
+                    })
 
     return disruptions
 
 
 async def get_line_status(lines: list[str]) -> dict:
-    feed_keys = set()
-    for line in lines:
-        fk = LINE_TO_FEED.get(line.upper())
-        if fk:
-            feed_keys.add(fk)
+    feed_keys = {
+        LINE_TO_FEED[l.upper()]
+        for l in lines
+        if l.upper() in LINE_TO_FEED
+    }
+
+    if not feed_keys:
+        return {
+            "lines_checked": lines,
+            "disruptions": [],
+            "has_disruption": False,
+            "disruption_count": 0,
+        }
 
     feeds = await asyncio.gather(*[fetch_feed(fk) for fk in feed_keys])
 
-    all_disruptions = []
+    all_disruptions: list[dict] = []
     for feed in feeds:
         if feed:
             all_disruptions.extend(_parse_disruptions(feed, lines))
 
-    unique = {d["header"]: d for d in all_disruptions if d.get("header")}.values()
+    seen: dict[str, dict] = {}
+    for d in all_disruptions:
+        key = d["header"]
+        if key and (key not in seen or seen[key]["delay_seconds"] < d["delay_seconds"]):
+            seen[key] = d
+
+    unique = list(seen.values())
 
     return {
         "lines_checked": lines,
-        "disruptions": list(unique),
-        "has_disruption": len(all_disruptions) > 0,
-        "disruption_count": len(all_disruptions),
+        "disruptions": unique,
+        "has_disruption": len(unique) > 0,
+        "disruption_count": len(unique),
     }
 
 
