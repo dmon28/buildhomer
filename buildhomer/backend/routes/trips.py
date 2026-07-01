@@ -3,18 +3,18 @@ from datetime import datetime, timezone, timedelta
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Request, BackgroundTasks, Query
 from pydantic import BaseModel
-from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.future import select
-from ..db import get_db
-from ..models import Trip, TripStatus, PaymentStatus, Route, User, Payment, Vehicle
-from ..agents.dispatcher_agent import find_available_van, assign_trip
+from supabase import Client
+from ..db import get_supabase
 from ..agents.traffic_agent import analyze_commute, get_drive_duration, get_transit_duration
+from ..agents.dispatcher_agent import find_available_van, assign_trip
 from ..utils.dodo_handler import create_payment_intent
 from ..utils.twilio_handler import send_trip_confirmation
 from ..utils.mta_client import get_line_status
 
 router = APIRouter(prefix="/trips", tags=["trips"])
 
+
+# ── Commute Prediction (no DB needed) ─────────────────────────────────────────
 
 def _parse_arrival_time(desired_arrival_time: str) -> datetime:
     now = datetime.now(tz=timezone.utc)
@@ -90,6 +90,8 @@ async def predict_route(
     }
 
 
+# ── DB-backed endpoints ────────────────────────────────────────────────────────
+
 class BookTripRequest(BaseModel):
     route_id: str
     origin_address: str
@@ -107,7 +109,7 @@ class BookTripRequest(BaseModel):
 
 
 class TripStatusUpdateRequest(BaseModel):
-    status: TripStatus
+    status: str
     actual_pickup_time: Optional[str] = None
     actual_dropoff_time: Optional[str] = None
 
@@ -130,12 +132,12 @@ class TripResponse(BaseModel):
     created_at: str
 
 
-async def _get_current_user(request: Request, db: AsyncSession) -> User:
+def _get_current_user(request: Request, sb: Client) -> dict:
     user_id = request.session.get("user_id")
     if not user_id:
         raise HTTPException(status_code=401, detail="Not authenticated.")
-    result = await db.execute(select(User).where(User.id == user_id))
-    user = result.scalar_one_or_none()
+    resp = sb.table("users").select("*").eq("id", user_id).limit(1).execute()
+    user = resp.data[0] if resp.data else None
     if not user:
         raise HTTPException(status_code=404, detail="User not found.")
     return user
@@ -146,14 +148,15 @@ async def book_trip(
     request: Request,
     body: BookTripRequest,
     background_tasks: BackgroundTasks,
-    db: AsyncSession = Depends(get_db),
+    sb: Client = Depends(get_supabase),
 ):
-    user = await _get_current_user(request, db)
+    user = _get_current_user(request, sb)
 
-    route_result = await db.execute(
-        select(Route).where(Route.id == body.route_id, Route.is_active == True)
+    route_resp = (
+        sb.table("routes").select("*")
+        .eq("id", body.route_id).eq("is_active", True).limit(1).execute()
     )
-    route = route_result.scalar_one_or_none()
+    route = route_resp.data[0] if route_resp.data else None
     if not route:
         raise HTTPException(status_code=404, detail="Route not found or inactive.")
 
@@ -164,96 +167,93 @@ async def book_trip(
     subway_lines = []
     if body.subway_line_context:
         subway_lines = [l.strip().upper() for l in body.subway_line_context.split(",")]
-    elif route.subway_lines:
-        subway_lines = [l.strip().upper() for l in route.subway_lines.split(",")]
+    elif route.get("subway_lines"):
+        subway_lines = [l.strip().upper() for l in route["subway_lines"].split(",")]
 
     mta_disruption = False
     if subway_lines:
-        from ..utils.mta_client import get_line_status
         try:
             mta_status = await get_line_status(subway_lines)
             mta_disruption = mta_status.get("has_disruption", False)
         except Exception:
             pass
 
-    trip = Trip(
-        rider_id=user.id,
-        route_id=route.id,
-        origin_address=body.origin_address,
-        destination_work_address=body.destination_work_address,
-        pickup_lat=body.pickup_lat,
-        pickup_lng=body.pickup_lng,
-        dropoff_lat=body.dropoff_lat,
-        dropoff_lng=body.dropoff_lng,
-        scheduled_pickup_time=scheduled_dt,
-        subway_line_context=body.subway_line_context,
-        mta_disruption_detected=mta_disruption,
-        calendar_event_id=body.calendar_event_id,
-        urgency_score=body.urgency_score or 0.0,
-        fare_cents=route.fare_cents,
-        status=TripStatus.pending,
-        payment_status=PaymentStatus.pending,
-        notes=body.notes,
-    )
-
+    trip_data: dict = {
+        "rider_id": user["id"],
+        "route_id": route["id"],
+        "origin_address": body.origin_address,
+        "destination_work_address": body.destination_work_address,
+        "pickup_lat": body.pickup_lat,
+        "pickup_lng": body.pickup_lng,
+        "dropoff_lat": body.dropoff_lat,
+        "dropoff_lng": body.dropoff_lng,
+        "scheduled_pickup_time": scheduled_dt.isoformat(),
+        "subway_line_context": body.subway_line_context,
+        "mta_disruption_detected": mta_disruption,
+        "calendar_event_id": body.calendar_event_id,
+        "urgency_score": body.urgency_score or 0.0,
+        "fare_cents": route["fare_cents"],
+        "status": "pending",
+        "payment_status": "pending",
+        "notes": body.notes,
+    }
     if body.calendar_event_time:
         try:
-            trip.calendar_event_time = datetime.fromisoformat(body.calendar_event_time)
+            trip_data["calendar_event_time"] = datetime.fromisoformat(body.calendar_event_time).isoformat()
         except Exception:
             pass
 
-    db.add(trip)
-    await db.flush()
+    trip_resp = sb.table("trips").insert(trip_data).execute()
+    trip = trip_resp.data[0]
 
     payment_ref = None
-    if user.email:
+    if user.get("email"):
         try:
             payment_intent = await create_payment_intent(
-                trip_id=str(trip.id),
-                rider_email=user.email,
-                amount_cents=route.fare_cents,
+                trip_id=trip["id"],
+                rider_email=user["email"],
+                amount_cents=route["fare_cents"],
             )
-            trip.payment_provider_ref = payment_intent.get("id")
+            sb.table("trips").update({
+                "payment_provider_ref": payment_intent.get("id"),
+            }).eq("id", trip["id"]).execute()
             payment_ref = payment_intent.get("client_secret") or payment_intent.get("id")
-            payment = Payment(
-                trip_id=trip.id,
-                rider_id=user.id,
-                provider="dodo",
-                provider_payment_id=payment_intent.get("id"),
-                amount_cents=route.fare_cents,
-                status=PaymentStatus.pending,
-            )
-            db.add(payment)
+            sb.table("payments").insert({
+                "trip_id": trip["id"],
+                "rider_id": user["id"],
+                "provider": "dodo",
+                "provider_payment_id": payment_intent.get("id"),
+                "amount_cents": route["fare_cents"],
+                "status": "pending",
+            }).execute()
         except Exception as e:
             print(f"Payment intent creation failed: {e}")
 
-    pickup_lat = body.pickup_lat or route.origin_lat
-    pickup_lng = body.pickup_lng or route.origin_lng
+    pickup_lat = body.pickup_lat or route["origin_lat"]
+    pickup_lng = body.pickup_lng or route["origin_lng"]
 
-    vehicle = await find_available_van(db, str(route.id), pickup_lat, pickup_lng)
+    vehicle = find_available_van(sb, route["id"], pickup_lat, pickup_lng)
     assignment = None
     if vehicle:
-        assignment = await assign_trip(db, trip, vehicle)
-    else:
-        await db.commit()
+        assignment = assign_trip(sb, trip, vehicle)
+        trip_resp2 = sb.table("trips").select("*").eq("id", trip["id"]).limit(1).execute()
+        trip = trip_resp2.data[0] if trip_resp2.data else trip
 
-    await db.refresh(trip)
-
-    if user.phone_number and assignment:
+    if user.get("phone_number") and assignment:
         background_tasks.add_task(
             send_trip_confirmation,
-            user.phone_number,
-            str(trip.id),
+            user["phone_number"],
+            trip["id"],
             assignment.get("van_number", "TBD"),
             f"{assignment.get('eta_minutes', '?')} min",
         )
 
     return {
-        "trip_id": str(trip.id),
-        "status": trip.status.value,
-        "payment_status": trip.payment_status.value,
+        "trip_id": trip["id"],
+        "status": trip["status"],
+        "payment_status": trip["payment_status"],
         "payment_ref": payment_ref,
-        "fare_cents": trip.fare_cents,
+        "fare_cents": trip["fare_cents"],
         "mta_disruption_detected": mta_disruption,
         "assignment": assignment,
         "message": "Trip booked." if assignment else "Trip queued — no van available yet.",
@@ -264,28 +264,28 @@ async def book_trip(
 async def my_trips(
     request: Request,
     limit: int = 20,
-    db: AsyncSession = Depends(get_db),
+    sb: Client = Depends(get_supabase),
 ):
-    user = await _get_current_user(request, db)
-    result = await db.execute(
-        select(Trip)
-        .where(Trip.rider_id == user.id)
-        .order_by(Trip.created_at.desc())
+    user = _get_current_user(request, sb)
+    resp = (
+        sb.table("trips").select("*")
+        .eq("rider_id", user["id"])
+        .order("created_at", desc=True)
         .limit(limit)
+        .execute()
     )
-    trips = result.scalars().all()
     return [
         {
-            "id": str(t.id),
-            "status": t.status.value,
-            "payment_status": t.payment_status.value,
-            "origin_address": t.origin_address,
-            "destination_work_address": t.destination_work_address,
-            "scheduled_pickup_time": t.scheduled_pickup_time.isoformat(),
-            "fare_cents": t.fare_cents,
-            "created_at": t.created_at.isoformat(),
+            "id": t["id"],
+            "status": t["status"],
+            "payment_status": t["payment_status"],
+            "origin_address": t["origin_address"],
+            "destination_work_address": t["destination_work_address"],
+            "scheduled_pickup_time": t["scheduled_pickup_time"],
+            "fare_cents": t["fare_cents"],
+            "created_at": t["created_at"],
         }
-        for t in trips
+        for t in (resp.data or [])
     ]
 
 
@@ -293,48 +293,49 @@ async def my_trips(
 async def get_trip(
     trip_id: str,
     request: Request,
-    db: AsyncSession = Depends(get_db),
+    sb: Client = Depends(get_supabase),
 ):
-    user = await _get_current_user(request, db)
+    user = _get_current_user(request, sb)
 
-    result = await db.execute(select(Trip).where(Trip.id == trip_id))
-    trip = result.scalar_one_or_none()
+    resp = sb.table("trips").select("*").eq("id", trip_id).limit(1).execute()
+    trip = resp.data[0] if resp.data else None
     if not trip:
         raise HTTPException(status_code=404, detail="Trip not found.")
 
-    if str(trip.rider_id) != str(user.id) and user.role.value not in ("driver", "admin"):
+    if str(trip["rider_id"]) != str(user["id"]) and user.get("role") not in ("driver", "admin"):
         raise HTTPException(status_code=403, detail="Access denied.")
 
     van_number = None
-    if trip.vehicle_id:
-        v_result = await db.execute(select(Vehicle).where(Vehicle.id == trip.vehicle_id))
-        v = v_result.scalar_one_or_none()
-        van_number = v.van_number if v else None
+    if trip.get("vehicle_id"):
+        v_resp = sb.table("vehicles").select("van_number").eq("id", trip["vehicle_id"]).limit(1).execute()
+        if v_resp.data:
+            van_number = v_resp.data[0].get("van_number")
 
     eta_minutes = None
-    if trip.estimated_arrival_time:
-        now = datetime.now(tz=timezone.utc)
-        arr = trip.estimated_arrival_time
-        if arr.tzinfo is None:
-            arr = arr.replace(tzinfo=timezone.utc)
-        eta_minutes = max(0, int((arr - now).total_seconds() / 60))
+    if trip.get("estimated_arrival_time"):
+        try:
+            arr = datetime.fromisoformat(trip["estimated_arrival_time"].replace("Z", "+00:00"))
+            now = datetime.now(tz=timezone.utc)
+            eta_minutes = max(0, int((arr - now).total_seconds() / 60))
+        except Exception:
+            pass
 
     return TripResponse(
-        id=str(trip.id),
-        rider_id=str(trip.rider_id),
-        route_id=str(trip.route_id),
-        status=trip.status.value,
-        payment_status=trip.payment_status.value,
-        fare_cents=trip.fare_cents,
-        origin_address=trip.origin_address,
-        destination_work_address=trip.destination_work_address,
-        scheduled_pickup_time=trip.scheduled_pickup_time.isoformat(),
-        estimated_arrival_time=trip.estimated_arrival_time.isoformat() if trip.estimated_arrival_time else None,
+        id=trip["id"],
+        rider_id=trip["rider_id"],
+        route_id=trip["route_id"],
+        status=trip["status"],
+        payment_status=trip["payment_status"],
+        fare_cents=trip["fare_cents"],
+        origin_address=trip["origin_address"],
+        destination_work_address=trip["destination_work_address"],
+        scheduled_pickup_time=trip["scheduled_pickup_time"],
+        estimated_arrival_time=trip.get("estimated_arrival_time"),
         van_number=van_number,
         eta_minutes=eta_minutes,
-        mta_disruption_detected=trip.mta_disruption_detected,
-        failsafe_triggered=trip.failsafe_triggered,
-        created_at=trip.created_at.isoformat(),
+        mta_disruption_detected=trip.get("mta_disruption_detected", False),
+        failsafe_triggered=trip.get("failsafe_triggered", False),
+        created_at=trip["created_at"],
     )
 
 
@@ -343,53 +344,52 @@ async def update_trip_status(
     trip_id: str,
     request: Request,
     body: TripStatusUpdateRequest,
-    db: AsyncSession = Depends(get_db),
+    sb: Client = Depends(get_supabase),
 ):
-    user = await _get_current_user(request, db)
+    user = _get_current_user(request, sb)
 
-    result = await db.execute(select(Trip).where(Trip.id == trip_id))
-    trip = result.scalar_one_or_none()
+    resp = sb.table("trips").select("*").eq("id", trip_id).limit(1).execute()
+    trip = resp.data[0] if resp.data else None
     if not trip:
         raise HTTPException(status_code=404, detail="Trip not found.")
 
-    if user.role.value not in ("driver", "admin"):
-        if str(trip.rider_id) != str(user.id):
+    if user.get("role") not in ("driver", "admin"):
+        if str(trip["rider_id"]) != str(user["id"]):
             raise HTTPException(status_code=403, detail="Access denied.")
-        if body.status not in (TripStatus.cancelled,):
+        if body.status != "cancelled":
             raise HTTPException(status_code=403, detail="Riders can only cancel trips.")
 
-    trip.status = body.status
+    now_iso = datetime.now(tz=timezone.utc).isoformat()
+    update_data: dict = {"status": body.status, "updated_at": now_iso}
     if body.actual_pickup_time:
-        trip.actual_pickup_time = datetime.fromisoformat(body.actual_pickup_time)
+        update_data["actual_pickup_time"] = body.actual_pickup_time
     if body.actual_dropoff_time:
-        trip.actual_dropoff_time = datetime.fromisoformat(body.actual_dropoff_time)
-    trip.updated_at = datetime.now(tz=timezone.utc)
+        update_data["actual_dropoff_time"] = body.actual_dropoff_time
 
-    await db.commit()
-    await db.refresh(trip)
-    return {"trip_id": trip_id, "status": trip.status.value}
+    sb.table("trips").update(update_data).eq("id", trip_id).execute()
+    return {"trip_id": trip_id, "status": body.status}
 
 
 @router.post("/analyze-commute")
 async def analyze_commute_endpoint(
     request: Request,
-    db: AsyncSession = Depends(get_db),
+    sb: Client = Depends(get_supabase),
 ):
-    user = await _get_current_user(request, db)
+    user = _get_current_user(request, sb)
 
-    if not user.home_address or not user.work_address:
+    if not user.get("home_address") or not user.get("work_address"):
         raise HTTPException(
             status_code=422,
             detail="Home and work address required. Update your profile first.",
         )
 
     subway_lines = []
-    if user.subway_line_preference:
-        subway_lines = [l.strip().upper() for l in user.subway_line_preference.split(",")]
+    if user.get("subway_line_preference"):
+        subway_lines = [l.strip().upper() for l in user["subway_line_preference"].split(",")]
 
     return await analyze_commute(
-        origin_address=user.home_address,
-        destination_address=user.work_address,
+        origin_address=user["home_address"],
+        destination_address=user["work_address"],
         subway_lines=subway_lines,
         urgency_score=0.5,
     )

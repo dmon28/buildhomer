@@ -1,9 +1,8 @@
 import json
+from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, Request, Header
-from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.future import select
-from ..db import get_db
-from ..models import Trip, Payment, PaymentStatus, TripStatus
+from supabase import Client
+from ..db import get_supabase
 from ..utils.dodo_handler import verify_dodo_signature, parse_dodo_event, refund_payment
 
 router = APIRouter(prefix="/payments", tags=["payments"])
@@ -12,7 +11,7 @@ router = APIRouter(prefix="/payments", tags=["payments"])
 @router.post("/webhook/dodo")
 async def dodo_webhook(
     request: Request,
-    db: AsyncSession = Depends(get_db),
+    sb: Client = Depends(get_supabase),
     x_dodo_signature: str = Header(default=""),
 ):
     payload_bytes = await request.body()
@@ -31,56 +30,53 @@ async def dodo_webhook(
     if not trip_id:
         return {"status": "ignored", "reason": "no trip_id in metadata"}
 
-    trip_result = await db.execute(select(Trip).where(Trip.id == trip_id))
-    trip = trip_result.scalar_one_or_none()
+    trip_resp = sb.table("trips").select("*").eq("id", trip_id).limit(1).execute()
+    trip = trip_resp.data[0] if trip_resp.data else None
     if not trip:
         return {"status": "ignored", "reason": f"trip {trip_id} not found"}
 
-    new_status_val = event.get("status", "")
-    new_payment_status = None
-    for member in PaymentStatus:
-        if member.value == new_status_val:
-            new_payment_status = member
-            break
+    new_status = event.get("status", "")
+    now_iso = datetime.now(tz=timezone.utc).isoformat()
 
-    if new_payment_status:
-        trip.payment_status = new_payment_status
-        if new_payment_status == PaymentStatus.paid and trip.status == TripStatus.pending:
-            trip.status = TripStatus.booked
-        if new_payment_status == PaymentStatus.failed:
-            trip.status = TripStatus.cancelled
+    trip_update: dict = {"updated_at": now_iso}
+    if new_status:
+        trip_update["payment_status"] = new_status
+        if new_status == "paid" and trip["status"] == "pending":
+            trip_update["status"] = "booked"
+        if new_status == "failed":
+            trip_update["status"] = "cancelled"
 
-    payment_result = await db.execute(select(Payment).where(Payment.trip_id == trip.id))
-    payment = payment_result.scalar_one_or_none()
+    sb.table("trips").update(trip_update).eq("id", trip_id).execute()
+
+    pay_resp = sb.table("payments").select("*").eq("trip_id", trip_id).limit(1).execute()
+    payment = pay_resp.data[0] if pay_resp.data else None
 
     if payment:
+        pay_update: dict = {"updated_at": now_iso, "webhook_payload": json.dumps(payload)}
         if event.get("provider_payment_id"):
-            payment.provider_payment_id = event["provider_payment_id"]
+            pay_update["provider_payment_id"] = event["provider_payment_id"]
         if event.get("provider_event_id"):
-            payment.provider_event_id = event["provider_event_id"]
-        if new_payment_status:
-            payment.status = new_payment_status
-        payment.webhook_payload = json.dumps(payload)
+            pay_update["provider_event_id"] = event["provider_event_id"]
+        if new_status:
+            pay_update["status"] = new_status
+        sb.table("payments").update(pay_update).eq("id", payment["id"]).execute()
     else:
-        payment = Payment(
-            trip_id=trip.id,
-            rider_id=trip.rider_id,
-            provider="dodo",
-            provider_payment_id=event.get("provider_payment_id"),
-            provider_event_id=event.get("provider_event_id"),
-            amount_cents=event.get("amount_cents") or trip.fare_cents,
-            status=new_payment_status or PaymentStatus.pending,
-            webhook_payload=json.dumps(payload),
-        )
-        db.add(payment)
-
-    await db.commit()
+        sb.table("payments").insert({
+            "trip_id": trip_id,
+            "rider_id": trip["rider_id"],
+            "provider": "dodo",
+            "provider_payment_id": event.get("provider_payment_id"),
+            "provider_event_id": event.get("provider_event_id"),
+            "amount_cents": event.get("amount_cents") or trip["fare_cents"],
+            "status": new_status or "pending",
+            "webhook_payload": json.dumps(payload),
+        }).execute()
 
     return {
         "status": "processed",
-        "trip_id": str(trip_id),
-        "payment_status": trip.payment_status.value,
-        "trip_status": trip.status.value,
+        "trip_id": trip_id,
+        "payment_status": trip_update.get("payment_status", trip["payment_status"]),
+        "trip_status": trip_update.get("status", trip["status"]),
     }
 
 
@@ -88,30 +84,30 @@ async def dodo_webhook(
 async def get_payment_status(
     trip_id: str,
     request: Request,
-    db: AsyncSession = Depends(get_db),
+    sb: Client = Depends(get_supabase),
 ):
     user_id = request.session.get("user_id")
     if not user_id:
         raise HTTPException(status_code=401, detail="Not authenticated.")
 
-    trip_result = await db.execute(select(Trip).where(Trip.id == trip_id))
-    trip = trip_result.scalar_one_or_none()
+    trip_resp = sb.table("trips").select("*").eq("id", trip_id).limit(1).execute()
+    trip = trip_resp.data[0] if trip_resp.data else None
     if not trip:
         raise HTTPException(status_code=404, detail="Trip not found.")
 
-    if str(trip.rider_id) != str(user_id):
+    if str(trip["rider_id"]) != str(user_id):
         raise HTTPException(status_code=403, detail="Access denied.")
 
-    payment_result = await db.execute(select(Payment).where(Payment.trip_id == trip.id))
-    payment = payment_result.scalar_one_or_none()
+    pay_resp = sb.table("payments").select("*").eq("trip_id", trip_id).limit(1).execute()
+    payment = pay_resp.data[0] if pay_resp.data else None
 
     return {
         "trip_id": trip_id,
-        "payment_status": trip.payment_status.value,
-        "trip_status": trip.status.value,
-        "fare_cents": trip.fare_cents,
-        "provider": payment.provider if payment else "dodo",
-        "provider_payment_id": payment.provider_payment_id if payment else None,
+        "payment_status": trip["payment_status"],
+        "trip_status": trip["status"],
+        "fare_cents": trip["fare_cents"],
+        "provider": payment["provider"] if payment else "dodo",
+        "provider_payment_id": payment.get("provider_payment_id") if payment else None,
     }
 
 
@@ -119,41 +115,47 @@ async def get_payment_status(
 async def request_refund(
     trip_id: str,
     request: Request,
-    db: AsyncSession = Depends(get_db),
+    sb: Client = Depends(get_supabase),
 ):
     user_id = request.session.get("user_id")
     if not user_id:
         raise HTTPException(status_code=401, detail="Not authenticated.")
 
-    trip_result = await db.execute(select(Trip).where(Trip.id == trip_id))
-    trip = trip_result.scalar_one_or_none()
+    trip_resp = sb.table("trips").select("*").eq("id", trip_id).limit(1).execute()
+    trip = trip_resp.data[0] if trip_resp.data else None
     if not trip:
         raise HTTPException(status_code=404, detail="Trip not found.")
 
-    if str(trip.rider_id) != str(user_id):
+    if str(trip["rider_id"]) != str(user_id):
         raise HTTPException(status_code=403, detail="Access denied.")
 
-    if trip.payment_status != PaymentStatus.paid:
+    if trip["payment_status"] != "paid":
         raise HTTPException(status_code=409, detail="Trip is not in a paid state.")
 
-    if trip.status == TripStatus.completed:
+    if trip["status"] == "completed":
         raise HTTPException(status_code=409, detail="Cannot refund a completed trip.")
 
-    payment_result = await db.execute(select(Payment).where(Payment.trip_id == trip.id))
-    payment = payment_result.scalar_one_or_none()
+    pay_resp = sb.table("payments").select("*").eq("trip_id", trip_id).limit(1).execute()
+    payment = pay_resp.data[0] if pay_resp.data else None
 
-    if not payment or not payment.provider_payment_id:
+    if not payment or not payment.get("provider_payment_id"):
         raise HTTPException(status_code=422, detail="No payment record found.")
 
     try:
-        refund_result = await refund_payment(payment.provider_payment_id)
+        refund_result = await refund_payment(payment["provider_payment_id"])
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"Refund failed: {e}")
 
-    trip.payment_status = PaymentStatus.refunded
-    trip.status = TripStatus.cancelled
-    payment.status = PaymentStatus.refunded
-    await db.commit()
+    now_iso = datetime.now(tz=timezone.utc).isoformat()
+    sb.table("trips").update({
+        "payment_status": "refunded",
+        "status": "cancelled",
+        "updated_at": now_iso,
+    }).eq("id", trip_id).execute()
+    sb.table("payments").update({
+        "status": "refunded",
+        "updated_at": now_iso,
+    }).eq("id", payment["id"]).execute()
 
     return {
         "trip_id": trip_id,

@@ -9,7 +9,7 @@ from dotenv import load_dotenv
 
 load_dotenv(dotenv_path=os.path.join(os.path.dirname(__file__), "..", ".env"))
 
-from .db import check_connection, init_db
+from .db import check_connection, init_db, _is_configured, get_supabase_client
 from .routes.auth import router as auth_router
 from .routes.trips import router as trips_router
 from .routes.payments import router as payments_router
@@ -24,7 +24,6 @@ _db_available: bool = False
 
 
 async def _failsafe_monitor_loop():
-    from .db import _is_configured, _get_session_local
     from .agents.failsafe_agent import monitor_active_trips
 
     while True:
@@ -32,11 +31,10 @@ async def _failsafe_monitor_loop():
         if not _is_configured():
             continue
         try:
-            SessionLocal = _get_session_local()
-            async with SessionLocal() as db:
-                triggered = await monitor_active_trips(db)
-                if triggered:
-                    print(f"[failsafe] {len(triggered)} trip(s) escalated.")
+            sb = get_supabase_client()
+            triggered = await monitor_active_trips(sb)
+            if triggered:
+                print(f"[failsafe] {len(triggered)} trip(s) escalated.")
         except Exception as e:
             print(f"[failsafe] monitor error: {e}")
 
@@ -48,15 +46,11 @@ async def lifespan(app: FastAPI):
 
     _db_available = await check_connection()
     if _db_available:
-        try:
-            await init_db()
-            print("Database tables ready.")
-        except Exception as e:
-            print(f"[startup] init_db warning: {e}")
+        await init_db()
     else:
         print(
             "[startup] No database — API running in degraded mode. "
-            "Fill in buildhomer/.env to enable persistence."
+            "Set SUPABASE_URL and SUPABASE_KEY, then run schema.sql in Supabase SQL Editor."
         )
 
     _failsafe_task = asyncio.create_task(_failsafe_monitor_loop())
@@ -122,7 +116,7 @@ async def health_check():
     db_ok = await _check()
     return {
         "status": "ok" if db_ok else "degraded",
-        "database": "connected" if db_ok else "unconfigured — set SUPABASE_* in buildhomer/.env",
+        "database": "connected" if db_ok else "run schema.sql in Supabase SQL Editor",
         "service": "buildhomer",
     }
 
