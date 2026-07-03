@@ -105,16 +105,6 @@ app.include_router(driver_router,   prefix="/api")
 app.include_router(traffic_router,  prefix="/api")
 
 
-@app.get("/", tags=["health"])
-async def root():
-    return {
-        "service": "Buildhomer API",
-        "version": "1.0.0",
-        "status": "ok",
-        "docs": "/docs",
-    }
-
-
 @app.get("/health", tags=["health"])
 async def health_check():
     db_ok = await check_connection()
@@ -125,8 +115,20 @@ async def health_check():
     }
 
 
-# ── Static file serving (production: React build, dev: falls back gracefully) ──
-if DIST_DIR.is_dir():
+@app.get("/api", tags=["health"])
+async def api_root():
+    return {
+        "service": "Buildhomer API",
+        "version": "1.0.0",
+        "status": "ok",
+        "docs": "/docs",
+    }
+
+
+# ── Static file serving: React build in production, graceful no-op in dev ──
+_DIST_READY = DIST_DIR.is_dir() and (DIST_DIR / "index.html").exists()
+
+if _DIST_READY:
     _assets = DIST_DIR / "assets"
     if _assets.is_dir():
         app.mount("/assets", StaticFiles(directory=str(_assets)), name="vite-assets")
@@ -136,10 +138,24 @@ if DIST_DIR.is_dir():
         f = DIST_DIR / "favicon.ico"
         return FileResponse(str(f)) if f.exists() else JSONResponse({}, status_code=404)
 
+    @app.get("/", include_in_schema=False)
+    async def serve_root():
+        return FileResponse(str(DIST_DIR / "index.html"))
+
     @app.get("/{full_path:path}", include_in_schema=False)
     async def serve_spa(full_path: str):
-        """Catch-all: return index.html so React Router handles client-side routing."""
+        """Return index.html for any non-API path so React Router works."""
         return FileResponse(str(DIST_DIR / "index.html"))
+else:
+    @app.get("/", tags=["health"])
+    async def root():
+        return {
+            "service": "Buildhomer API",
+            "version": "1.0.0",
+            "status": "ok",
+            "docs": "/docs",
+            "note": "React build not found — run: npm --prefix buildhomer-predictor run build",
+        }
 
 
 @app.exception_handler(Exception)
