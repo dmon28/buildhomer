@@ -243,7 +243,7 @@ export default function CommutePredictor() {
             lineHeight: 1.2,
             marginBottom: 10,
           }}>
-            Beat the subway.<br />
+            Beat the train.<br />
             <span style={{ color: 'var(--accent)' }}>$6 flat, door to door.</span>
           </h1>
           <p style={{ color: 'var(--muted)', fontSize: 14, lineHeight: 1.6 }}>
