@@ -193,7 +193,12 @@ export default function CommutePredictor() {
     setError('')
     try {
       const { data } = await api.get('/auth/google/login')
-      window.top.location.href = data.auth_url
+      const a = document.createElement('a')
+      a.href = data.auth_url
+      a.target = '_top'
+      document.body.appendChild(a)
+      a.click()
+      document.body.removeChild(a)
     } catch (err) {
       const detail = err?.response?.data?.detail || 'Sign-in unavailable. Check back soon.'
       setError(detail)
