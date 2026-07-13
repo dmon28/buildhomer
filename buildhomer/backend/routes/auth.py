@@ -18,7 +18,7 @@ GOOGLE_CLIENT_SECRET = (
     or os.getenv("GOOGLE_CLIENT_SECRET", "")
 )
 # Redirect URI registered in Google Cloud Console — must match exactly
-GOOGLE_REDIRECT_URI = os.getenv(
+GOOGLE_REDIRECT_URI_PROD = os.getenv(
     "GOOGLE_REDIRECT_URI", "https://buildhomer.com/auth/google/callback"
 )
 
@@ -29,12 +29,45 @@ SCOPES = [
 ]
 
 
-def _client_config() -> dict:
+def _resolve_redirect_uri(request) -> str:
+    """Pick the right redirect URI based on where the request came from.
+
+    In production (buildhomer.com / buildhomer.replit.app) use the canonical URI.
+    In dev (*.replit.dev / localhost) use the same host so the callback reaches
+    this dev server directly — no need to deploy just to test the flow.
+    """
+    origin = (
+        request.headers.get("origin")
+        or request.headers.get("referer")
+        or ""
+    )
+    host = str(request.base_url.hostname or "")
+
+    is_dev = (
+        "replit.dev" in origin
+        or "replit.dev" in host
+        or "localhost" in host
+        or "127.0.0.1" in host
+    )
+
+    if is_dev:
+        # Build redirect URI that points back to THIS dev server
+        base = str(request.base_url).rstrip("/")
+        # base_url comes from the internal proxy — swap to the public dev domain
+        dev_domain = os.getenv("REPLIT_DEV_DOMAIN", "")
+        if dev_domain:
+            return f"https://{dev_domain}/auth/google/callback"
+        return f"{base}/auth/google/callback"
+
+    return GOOGLE_REDIRECT_URI_PROD
+
+
+def _client_config(redirect_uri: str) -> dict:
     return {
         "web": {
             "client_id": GOOGLE_CLIENT_ID,
             "client_secret": GOOGLE_CLIENT_SECRET,
-            "redirect_uris": [GOOGLE_REDIRECT_URI],
+            "redirect_uris": [redirect_uri],
             "auth_uri": "https://accounts.google.com/o/oauth2/auth",
             "token_uri": "https://oauth2.googleapis.com/token",
         }
@@ -61,12 +94,13 @@ class UserResponse(BaseModel):
 
 
 @router.get("/google/status", tags=["auth"])
-async def google_oauth_status():
+async def google_oauth_status(request: Request):
     """Check whether Google OAuth credentials are configured."""
     configured = bool(GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET)
+    redirect_uri = _resolve_redirect_uri(request)
     return {
         "configured": configured,
-        "redirect_uri": GOOGLE_REDIRECT_URI,
+        "redirect_uri": redirect_uri,
         "message": (
             "Google OAuth is ready."
             if configured
@@ -83,13 +117,15 @@ async def google_login(request: Request):
             detail="Google OAuth not configured. Set GOOGLE_OAUTH_CLIENT_ID and GOOGLE_OAUTH_CLIENT_SECRET.",
         )
     from google_auth_oauthlib.flow import Flow
+    redirect_uri = _resolve_redirect_uri(request)
     flow = Flow.from_client_config(
-        _client_config(), scopes=SCOPES, redirect_uri=GOOGLE_REDIRECT_URI
+        _client_config(redirect_uri), scopes=SCOPES, redirect_uri=redirect_uri
     )
     auth_url, state = flow.authorization_url(
         access_type="offline", include_granted_scopes="true", prompt="consent"
     )
     request.session["oauth_state"] = state
+    request.session["oauth_redirect_uri"] = redirect_uri
     return {"auth_url": auth_url}
 
 
@@ -102,8 +138,10 @@ async def _handle_google_callback(
     """Core callback logic — shared between /auth/google/callback and /api/auth/google/callback."""
     from google_auth_oauthlib.flow import Flow
 
+    # Use the redirect_uri that was stored when the login was initiated
+    redirect_uri = request.session.get("oauth_redirect_uri") or _resolve_redirect_uri(request)
     flow = Flow.from_client_config(
-        _client_config(), scopes=SCOPES, redirect_uri=GOOGLE_REDIRECT_URI
+        _client_config(redirect_uri), scopes=SCOPES, redirect_uri=redirect_uri
     )
     try:
         flow.fetch_token(code=code)
