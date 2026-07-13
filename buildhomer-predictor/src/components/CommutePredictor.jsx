@@ -1,4 +1,4 @@
-import { useState, useCallback } from 'react'
+import { useState, useEffect, useCallback } from 'react'
 import axios from 'axios'
 
 const api = axios.create({ baseURL: '/api' })
@@ -114,20 +114,99 @@ function ResultCard({ icon, label, children, accent, highlight }) {
   )
 }
 
+function GoogleSignInButton({ onClick, loading }) {
+  return (
+    <button
+      onClick={onClick}
+      disabled={loading}
+      style={{
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        gap: 10,
+        background: '#fff',
+        color: '#3c4043',
+        border: '1px solid #dadce0',
+        borderRadius: 10,
+        padding: '11px 20px',
+        fontWeight: 600,
+        fontSize: 15,
+        cursor: loading ? 'default' : 'pointer',
+        opacity: loading ? 0.7 : 1,
+        transition: 'box-shadow 0.15s',
+        width: '100%',
+      }}
+      onMouseEnter={e => { if (!loading) e.currentTarget.style.boxShadow = '0 2px 8px rgba(0,0,0,0.18)' }}
+      onMouseLeave={e => { e.currentTarget.style.boxShadow = 'none' }}
+    >
+      <svg width="18" height="18" viewBox="0 0 18 18">
+        <path fill="#4285F4" d="M17.64 9.2c0-.637-.057-1.251-.164-1.84H9v3.481h4.844c-.209 1.125-.843 2.078-1.796 2.717v2.258h2.908c1.702-1.567 2.684-3.875 2.684-6.615z"/>
+        <path fill="#34A853" d="M9 18c2.43 0 4.467-.806 5.956-2.18l-2.908-2.259c-.806.54-1.837.86-3.048.86-2.344 0-4.328-1.584-5.036-3.711H.957v2.332A8.997 8.997 0 0 0 9 18z"/>
+        <path fill="#FBBC05" d="M3.964 10.71A5.41 5.41 0 0 1 3.682 9c0-.593.102-1.17.282-1.71V4.958H.957A8.996 8.996 0 0 0 0 9c0 1.452.348 2.827.957 4.042l3.007-2.332z"/>
+        <path fill="#EA4335" d="M9 3.58c1.321 0 2.508.454 3.44 1.345l2.582-2.58C13.463.891 11.426 0 9 0A8.997 8.997 0 0 0 .957 4.958L3.964 6.29C4.672 4.163 6.656 3.58 9 3.58z"/>
+      </svg>
+      {loading ? 'Redirecting to Google…' : 'Sign in with Google'}
+    </button>
+  )
+}
+
 export default function CommutePredictor() {
-  const [form, setForm] = useState({
-    home: '',
-    work: '',
-    arrivalTime: '09:00',
-  })
+  const [form, setForm] = useState({ home: '', work: '', arrivalTime: '09:00' })
   const [loading, setLoading] = useState(false)
   const [result, setResult] = useState(null)
   const [error, setError] = useState('')
   const [booking, setBooking] = useState(false)
   const [booked, setBooked] = useState(false)
 
+  const [user, setUser] = useState(null)
+  const [authChecked, setAuthChecked] = useState(false)
+  const [signingIn, setSigningIn] = useState(false)
+  const [oauthReady, setOauthReady] = useState(null)
+
+  useEffect(() => {
+    // Check OAuth config status
+    api.get('/auth/google/status')
+      .then(r => setOauthReady(r.data.configured))
+      .catch(() => setOauthReady(false))
+
+    // Check if already signed in
+    api.get('/auth/me')
+      .then(r => setUser(r.data))
+      .catch(() => setUser(null))
+      .finally(() => setAuthChecked(true))
+
+    // Handle redirect back from Google
+    const params = new URLSearchParams(window.location.search)
+    if (params.get('login') === 'success') {
+      window.history.replaceState({}, '', '/')
+      api.get('/auth/me')
+        .then(r => setUser(r.data))
+        .catch(() => {})
+    }
+  }, [])
+
   const set = useCallback((key) => (e) =>
     setForm(f => ({ ...f, [key]: e.target.value })), [])
+
+  async function signIn() {
+    setSigningIn(true)
+    setError('')
+    try {
+      const { data } = await api.get('/auth/google/login')
+      window.location.href = data.auth_url
+    } catch (err) {
+      const detail = err?.response?.data?.detail || 'Sign-in unavailable. Check back soon.'
+      setError(detail)
+      setSigningIn(false)
+    }
+  }
+
+  async function signOut() {
+    await api.post('/auth/logout').catch(() => {})
+    setUser(null)
+    setResult(null)
+    setBooked(false)
+  }
 
   async function predict(e) {
     e.preventDefault()
@@ -151,16 +230,13 @@ export default function CommutePredictor() {
             desired_arrival_time: form.arrivalTime,
           },
         }),
-        api.get('/traffic/mta-status', {
-          params: { lines: lines.join(',') },
-        }),
+        api.get('/traffic/mta-status', { params: { lines: lines.join(',') } }),
       ])
 
       const van = vanRes.status === 'fulfilled' ? vanRes.value.data : null
       const mta = mtaRes.status === 'fulfilled' ? mtaRes.value.data : null
-
       setResult({ van, mta, lines })
-    } catch (err) {
+    } catch {
       setError('Could not reach server. Is the API running?')
     } finally {
       setLoading(false)
@@ -169,7 +245,12 @@ export default function CommutePredictor() {
 
   async function bookVan() {
     if (!result?.van) return
+    if (!user) {
+      setError('sign-in-required')
+      return
+    }
     setBooking(true)
+    setError('')
     try {
       const pickup = new Date()
       pickup.setMinutes(pickup.getMinutes() + (result.van.van_eta_minutes || 20))
@@ -183,10 +264,11 @@ export default function CommutePredictor() {
       setBooked(true)
     } catch (err) {
       const msg = err?.response?.data?.detail
-      if (msg?.toLowerCase().includes('auth') || err?.response?.status === 401) {
-        setError('Sign in first — go to /auth/google/login on the API.')
+      if (err?.response?.status === 401) {
+        setUser(null)
+        setError('sign-in-required')
       } else if (err?.response?.status === 404) {
-        setError('No active route configured yet. Add a route in the database first.')
+        setError('No active route configured yet.')
       } else {
         setError(msg || 'Booking failed. Try again.')
       }
@@ -199,7 +281,6 @@ export default function CommutePredictor() {
   const mtaData = result?.mta
   const hasDisruption = mtaData?.has_disruption
   const vanRecommended = hasDisruption || (vanData && vanData.van_eta_minutes < 30)
-
   const subwayMinutes = vanData?.subway_eta_minutes ?? (hasDisruption ? 45 : 32)
 
   return (
@@ -207,21 +288,84 @@ export default function CommutePredictor() {
 
       {/* Header */}
       <header style={{
-        padding: '20px 20px 16px',
+        padding: '14px 20px',
         borderBottom: '1px solid var(--border)',
         background: 'var(--surface)',
       }}>
-        <div style={{ maxWidth: 520, margin: '0 auto', display: 'flex', alignItems: 'center', gap: 10 }}>
+        <div style={{
+          maxWidth: 520,
+          margin: '0 auto',
+          display: 'flex',
+          alignItems: 'center',
+          gap: 10,
+        }}>
           <div style={{
             width: 36, height: 36, borderRadius: 10,
             background: 'linear-gradient(135deg, var(--accent), #a78bfa)',
             display: 'flex', alignItems: 'center', justifyContent: 'center',
-            fontSize: 18,
+            fontSize: 18, flexShrink: 0,
           }}>🚐</div>
-          <div>
+          <div style={{ flex: 1 }}>
             <div style={{ fontWeight: 800, fontSize: 17, letterSpacing: -0.3 }}>Buildhomer</div>
             <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: -1 }}>Commute Predictor</div>
           </div>
+
+          {/* Auth area */}
+          {authChecked && (
+            user ? (
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <div style={{ textAlign: 'right' }}>
+                  <div style={{ fontSize: 13, fontWeight: 600 }}>{user.full_name || user.email}</div>
+                  <div style={{ fontSize: 11, color: 'var(--muted)' }}>{user.email}</div>
+                </div>
+                <button
+                  onClick={signOut}
+                  style={{
+                    background: 'var(--surface2)',
+                    border: '1px solid var(--border)',
+                    borderRadius: 8,
+                    padding: '5px 10px',
+                    color: 'var(--muted)',
+                    fontSize: 12,
+                    cursor: 'pointer',
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  Sign out
+                </button>
+              </div>
+            ) : (
+              oauthReady && (
+                <button
+                  onClick={signIn}
+                  disabled={signingIn}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 6,
+                    background: '#fff',
+                    color: '#3c4043',
+                    border: '1px solid #dadce0',
+                    borderRadius: 8,
+                    padding: '7px 12px',
+                    fontWeight: 600,
+                    fontSize: 13,
+                    cursor: signingIn ? 'default' : 'pointer',
+                    whiteSpace: 'nowrap',
+                    opacity: signingIn ? 0.7 : 1,
+                  }}
+                >
+                  <svg width="14" height="14" viewBox="0 0 18 18">
+                    <path fill="#4285F4" d="M17.64 9.2c0-.637-.057-1.251-.164-1.84H9v3.481h4.844c-.209 1.125-.843 2.078-1.796 2.717v2.258h2.908c1.702-1.567 2.684-3.875 2.684-6.615z"/>
+                    <path fill="#34A853" d="M9 18c2.43 0 4.467-.806 5.956-2.18l-2.908-2.259c-.806.54-1.837.86-3.048.86-2.344 0-4.328-1.584-5.036-3.711H.957v2.332A8.997 8.997 0 0 0 9 18z"/>
+                    <path fill="#FBBC05" d="M3.964 10.71A5.41 5.41 0 0 1 3.682 9c0-.593.102-1.17.282-1.71V4.958H.957A8.996 8.996 0 0 0 0 9c0 1.452.348 2.827.957 4.042l3.007-2.332z"/>
+                    <path fill="#EA4335" d="M9 3.58c1.321 0 2.508.454 3.44 1.345l2.582-2.58C13.463.891 11.426 0 9 0A8.997 8.997 0 0 0 .957 4.958L3.964 6.29C4.672 4.163 6.656 3.58 9 3.58z"/>
+                  </svg>
+                  {signingIn ? 'Redirecting…' : 'Sign in'}
+                </button>
+              )
+            )
+          )}
         </div>
       </header>
 
@@ -293,7 +437,7 @@ export default function CommutePredictor() {
             />
           </label>
 
-          {error && (
+          {error && error !== 'sign-in-required' && (
             <div style={{
               padding: '10px 14px',
               background: '#ef444420',
@@ -320,6 +464,7 @@ export default function CommutePredictor() {
               marginTop: 4,
               transition: 'opacity 0.15s',
               opacity: loading ? 0.7 : 1,
+              cursor: loading ? 'default' : 'pointer',
             }}
           >
             {loading ? '⏳ Checking live data…' : '🔍 Check My Commute'}
@@ -359,19 +504,13 @@ export default function CommutePredictor() {
                 </span>
                 <span style={{ color: 'var(--muted)', fontSize: 15 }}>min estimated</span>
               </div>
-              {hasDisruption && (
-                <div style={{
-                  display: 'flex', alignItems: 'center', gap: 6,
-                  color: 'var(--yellow)', fontSize: 13, fontWeight: 500,
-                }}>
+              {hasDisruption ? (
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, color: 'var(--yellow)', fontSize: 13, fontWeight: 500 }}>
                   <span>⚠️</span>
                   <span>Delays detected — add buffer time</span>
                 </div>
-              )}
-              {!hasDisruption && (
-                <div style={{ color: 'var(--green)', fontSize: 13 }}>
-                  ✓ Good service on your lines
-                </div>
+              ) : (
+                <div style={{ color: 'var(--green)', fontSize: 13 }}>✓ Good service on your lines</div>
               )}
               <div style={{ marginTop: 8, color: 'var(--muted)', fontSize: 13 }}>
                 Free with MetroCard · Shared with everyone
@@ -419,6 +558,27 @@ export default function CommutePredictor() {
                   }}>
                     ✅ Van booked! Check your SMS for confirmation.
                   </div>
+                ) : error === 'sign-in-required' ? (
+                  <div style={{
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 10,
+                    padding: '16px',
+                    background: '#6c63ff10',
+                    border: '1px solid var(--accent)',
+                    borderRadius: 12,
+                  }}>
+                    <p style={{ margin: 0, fontSize: 14, color: 'var(--muted)', textAlign: 'center' }}>
+                      Sign in to book your van
+                    </p>
+                    {oauthReady ? (
+                      <GoogleSignInButton onClick={signIn} loading={signingIn} />
+                    ) : (
+                      <div style={{ fontSize: 13, color: 'var(--muted)', textAlign: 'center' }}>
+                        Google sign-in not yet configured by the operator.
+                      </div>
+                    )}
+                  </div>
                 ) : (
                   <button
                     onClick={bookVan}
@@ -432,10 +592,11 @@ export default function CommutePredictor() {
                       padding: '15px',
                       fontWeight: 700,
                       fontSize: 16,
+                      cursor: booking ? 'default' : 'pointer',
                       transition: 'background 0.15s',
                     }}
                   >
-                    {booking ? '⏳ Booking…' : '🚐 Book Van — $6 flat'}
+                    {booking ? '⏳ Booking…' : user ? '🚐 Book Van — $6 flat' : '🚐 Book Van — Sign in to confirm'}
                   </button>
                 )}
               </ResultCard>
@@ -461,7 +622,7 @@ export default function CommutePredictor() {
                 <span style={{ fontSize: 24 }}>⚡</span>
                 <div>
                   <div style={{ fontWeight: 700, fontSize: 14 }}>
-                    Save ~{Math.max(0, (subwayMinutes) - (vanData.van_eta_minutes ?? 18))} minutes today
+                    Save ~{Math.max(0, subwayMinutes - (vanData.van_eta_minutes ?? 18))} minutes today
                   </div>
                   <div style={{ fontSize: 13, color: 'var(--muted)', marginTop: 2 }}>
                     MTA delays mean the van wins right now.

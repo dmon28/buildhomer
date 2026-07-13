@@ -1,23 +1,31 @@
 import os
 from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import RedirectResponse
 from pydantic import BaseModel
 from supabase import Client
 from ..db import get_supabase
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
-GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "")
-GOOGLE_CLIENT_SECRET = os.getenv("GOOGLE_CLIENT_SECRET", "")
+# Accept both naming conventions; GOOGLE_OAUTH_CLIENT_ID is preferred
+GOOGLE_CLIENT_ID = (
+    os.getenv("GOOGLE_OAUTH_CLIENT_ID")
+    or os.getenv("GOOGLE_CLIENT_ID", "")
+)
+GOOGLE_CLIENT_SECRET = (
+    os.getenv("GOOGLE_OAUTH_CLIENT_SECRET")
+    or os.getenv("GOOGLE_CLIENT_SECRET", "")
+)
+# Redirect URI registered in Google Cloud Console — must match exactly
 GOOGLE_REDIRECT_URI = os.getenv(
-    "GOOGLE_REDIRECT_URI", "http://localhost:8000/auth/google/callback"
+    "GOOGLE_REDIRECT_URI", "https://buildhomer.com/auth/google/callback"
 )
 
 SCOPES = [
     "openid",
     "https://www.googleapis.com/auth/userinfo.email",
     "https://www.googleapis.com/auth/userinfo.profile",
-    "https://www.googleapis.com/auth/calendar.readonly",
 ]
 
 
@@ -52,15 +60,32 @@ class UserResponse(BaseModel):
     created_at: str
 
 
+@router.get("/google/status", tags=["auth"])
+async def google_oauth_status():
+    """Check whether Google OAuth credentials are configured."""
+    configured = bool(GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET)
+    return {
+        "configured": configured,
+        "redirect_uri": GOOGLE_REDIRECT_URI,
+        "message": (
+            "Google OAuth is ready."
+            if configured
+            else "Set GOOGLE_OAUTH_CLIENT_ID and GOOGLE_OAUTH_CLIENT_SECRET secrets in Replit."
+        ),
+    }
+
+
 @router.get("/google/login")
 async def google_login(request: Request):
     if not GOOGLE_CLIENT_ID or not GOOGLE_CLIENT_SECRET:
         raise HTTPException(
             status_code=503,
-            detail="Google OAuth not configured. Set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET.",
+            detail="Google OAuth not configured. Set GOOGLE_OAUTH_CLIENT_ID and GOOGLE_OAUTH_CLIENT_SECRET.",
         )
     from google_auth_oauthlib.flow import Flow
-    flow = Flow.from_client_config(_client_config(), scopes=SCOPES, redirect_uri=GOOGLE_REDIRECT_URI)
+    flow = Flow.from_client_config(
+        _client_config(), scopes=SCOPES, redirect_uri=GOOGLE_REDIRECT_URI
+    )
     auth_url, state = flow.authorization_url(
         access_type="offline", include_granted_scopes="true", prompt="consent"
     )
@@ -68,15 +93,18 @@ async def google_login(request: Request):
     return {"auth_url": auth_url}
 
 
-@router.get("/google/callback")
-async def google_callback(
+async def _handle_google_callback(
     request: Request,
     code: str,
     state: str,
-    sb: Client = Depends(get_supabase),
-):
+    sb: Client,
+) -> RedirectResponse:
+    """Core callback logic — shared between /auth/google/callback and /api/auth/google/callback."""
     from google_auth_oauthlib.flow import Flow
-    flow = Flow.from_client_config(_client_config(), scopes=SCOPES, redirect_uri=GOOGLE_REDIRECT_URI)
+
+    flow = Flow.from_client_config(
+        _client_config(), scopes=SCOPES, redirect_uri=GOOGLE_REDIRECT_URI
+    )
     try:
         flow.fetch_token(code=code)
     except Exception as e:
@@ -99,11 +127,10 @@ async def google_callback(
 
     resp = sb.table("users").select("*").eq("email", email).limit(1).execute()
     existing = resp.data[0] if resp.data else None
-
     now_iso = datetime.now(tz=timezone.utc).isoformat()
 
     if existing:
-        update_data = {
+        update_data: dict = {
             "google_oauth_token": credentials.token,
             "updated_at": now_iso,
         }
@@ -113,7 +140,6 @@ async def google_callback(
             update_data["full_name"] = userinfo["name"]
         sb.table("users").update(update_data).eq("id", existing["id"]).execute()
         user_id = existing["id"]
-        needs_phone = not existing.get("phone_number")
     else:
         insert_resp = sb.table("users").insert({
             "email": email,
@@ -122,18 +148,20 @@ async def google_callback(
             "google_oauth_token": credentials.token,
             "google_refresh_token": credentials.refresh_token,
         }).execute()
-        user = insert_resp.data[0]
-        user_id = user["id"]
-        needs_phone = True
+        user_id = insert_resp.data[0]["id"]
 
     request.session["user_id"] = user_id
-    return {
-        "message": "Login successful",
-        "user_id": user_id,
-        "email": email,
-        "full_name": userinfo.get("name"),
-        "needs_phone": needs_phone,
-    }
+    return RedirectResponse(url="/?login=success", status_code=302)
+
+
+@router.get("/google/callback")
+async def google_callback(
+    request: Request,
+    code: str,
+    state: str,
+    sb: Client = Depends(get_supabase),
+):
+    return await _handle_google_callback(request, code, state, sb)
 
 
 @router.post("/phone", response_model=UserResponse)
@@ -168,7 +196,6 @@ async def update_phone(
 
     updated = sb.table("users").update(update_data).eq("id", user_id).execute()
     u = updated.data[0]
-
     return UserResponse(
         id=u["id"],
         email=u["email"],

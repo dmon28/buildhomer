@@ -105,6 +105,22 @@ app.include_router(driver_router,   prefix="/api")
 app.include_router(traffic_router,  prefix="/api")
 
 
+# ── Bare /auth/google/callback — registered BEFORE the SPA catch-all so the
+#    backend handles the Google redirect even when the React build is live.
+#    Google Cloud Console must list https://buildhomer.com/auth/google/callback
+#    as an authorised redirect URI.
+@app.get("/auth/google/callback", include_in_schema=False)
+async def google_callback_root(
+    request: Request,
+    code: str,
+    state: str,
+):
+    from .db import get_supabase_client
+    from .routes.auth import _handle_google_callback
+    sb = get_supabase_client()
+    return await _handle_google_callback(request, code, state, sb)
+
+
 @app.get("/health", tags=["health"])
 async def health_check():
     db_ok = await check_connection()
